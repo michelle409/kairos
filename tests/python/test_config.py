@@ -127,7 +127,8 @@ def test_timeframe_retention_exceeds_minimum(cfg: dict) -> None:
     tfs = cfg["timeframes"]
     assert set(tfs) == {"m1", "m5", "m15", "h1", "h4", "d1"}
     for name, tf in tfs.items():
-        assert tf["retain"] >= tf["min"] * 2, f"{name}: retain {tf['retain']} too close to min {tf['min']}"
+        msg = f"{name}: retain {tf['retain']} too close to min {tf['min']}"
+        assert tf["retain"] >= tf["min"] * 2, msg
     total = sum(tf["retain"] for tf in tfs.values())
     assert total < 20000, f"{total} candles will not sit comfortably in process memory"
 
@@ -160,7 +161,18 @@ def test_calendar_is_configured(cfg: dict) -> None:
     """A weekend is a 47h gap; untreated, every timeframe rebuilds each Monday (SPEC 25.4)."""
     cal = cfg["calendar"]
     assert cal["path"].startswith("~/"), "calendar lives outside the repo"
-    assert cal["week_open_utc"] and cal["week_close_utc"]
+    assert cal["week_open_utc"]
+    assert cal["week_close_utc"]
+
+
+def test_ladder_sizes_off_the_worst_price(cfg: dict) -> None:
+    """Sizing off the best price means a fill at the worst exceeds the risk budget (SPEC 26.2)."""
+    lad = cfg["ladder"]
+    assert lad["size_reference"] == "worst"
+    assert lad["min_leg_spacing_usd"] > 0
+    assert 1 < lad["max_legs"] <= 20
+    assert lad["ttl_minutes"] > 0, "unfilled legs must expire or they outlive the setup"
+    assert lad["remainder_bias"] in ("best", "near")
 
 
 def test_simulation_is_seeded(cfg: dict) -> None:
