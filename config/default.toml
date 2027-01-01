@@ -176,6 +176,18 @@ path = "~/.kairos/calendar.toml"
 week_open_utc = "Sun 22:00"
 week_close_utc = "Fri 22:00"
 
+# Telegram signals give an entry range, not a price. Fill it as a ladder
+# of limit orders spread across the range (SPEC 26).
+[ladder]
+enabled = true
+min_leg_spacing_usd = 1.0    # finest spacing; widens when lots are scarce
+max_legs = 8                 # past this the legs are smaller than the spread
+remainder_bias = "best"      # best | near — where surplus min-lots go
+ttl_minutes = 30             # cancel unfilled legs; the setup is stale
+size_reference = "worst"     # size off the worst price in the range. Never
+                             # "best": filling at the worst price would then
+                             # exceed the risk budget (SPEC 26.2)
+
 [partial_exits]
 # [r_multiple, fraction_to_close]
 tp1 = [1.0, 0.40]
