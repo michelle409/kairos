@@ -14,7 +14,7 @@ requires-python = ">=3.11"
 manifest-path = "crates/kairos-py/Cargo.toml"
 module-name = "kairos._libkairos"
 python-source = "python"
-features = ["pyo3/extension-module"]
+features = ["extension-module"]
 
 [tool.ruff]
 line-length = 100
