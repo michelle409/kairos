@@ -14,6 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Pin the interpreter. pyo3-ffi probes whatever Python is on PATH at
+      # build time, and the runner image tracks the newest release — which
+      # will periodically be newer than pyo3 supports. Pinning here means
+      # CI builds against the version we actually target.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

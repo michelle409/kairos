@@ -84,3 +84,20 @@ env vars  >  ~/.kairos/local.toml  >  config/default.toml
 
 At startup the resolved config is validated and printed with secrets masked.
 If something is wrong it fails there, not mid-trade.
+
+---
+
+## Python version
+
+PyO3 supports a bounded range of CPython versions, and `pyo3-ffi` probes
+whichever interpreter is on `PATH` when the Rust core is built. A newer
+Python than PyO3 supports fails the build outright:
+
+```
+error: the configured Python interpreter version (3.14) is newer than
+       PyO3's maximum supported version (3.13)
+```
+
+CI pins 3.11 for this reason. Locally, build inside the project venv so the
+same interpreter is found. If you upgrade Python past PyO3's ceiling, bump
+`pyo3` in the workspace `Cargo.toml` first.

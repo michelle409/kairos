@@ -9,7 +9,13 @@ publish = false
 
 [lib]
 name = "_libkairos"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Enabled by maturin only. Off by default so `cargo test --all-targets`
+# can link a test binary without libpython.
+extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 kairos-core = { workspace = true, features = ["python"] }

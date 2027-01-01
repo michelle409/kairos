@@ -677,3 +677,109 @@ confirming signal while positioned:
 `cedinvest/awesome-smart-money-concepts` (link list) ·
 `hansparson/metatrader5-xauusd-bot` (no published backtest; confidence
 threshold 0.45, below chance)
+
+---
+
+## 11. Detector registry
+
+Every detector, with its evidence and its status. Nothing in the build that
+is not on this list; nothing on this list without a reason to be.
+
+**Evidence** is what the research actually supports:
+*measured* — a published backtest with trade counts;
+*structural* — no standalone number, but it gates or feeds a measured one;
+*unverified* — widely taught, no result we could confirm. Unverified
+detectors ship behind a config flag, default off, until our own walk-forward
+says otherwise.
+
+### Structure — 30 points
+
+| # | Detector | Evidence | Note |
+|---|---|---|---|
+| 1 | Swing high / low | structural | 3-bar lookback, confirmed after N closes, alternation enforced |
+| 2 | Trend state (HH/HL vs LH/LL) | structural | The 1H gate. Vetoes, does not score |
+| 3 | BOS — break of structure | measured | 4-swing ordering, §2.4. Confirm-or-discard |
+| 4 | CHoCH — change of character | measured | Same ruleset, inverted ordering |
+| 5 | MSS — market structure shift | structural | A CHoCH that follows a sweep. The entry trigger |
+| 6 | Equal highs / lows | structural | Tolerance 0.25 × ATR, not % of range |
+
+### Liquidity — 25 points
+
+| # | Detector | Evidence | Note |
+|---|---|---|---|
+| 7 | PDH / PDL sweep | measured | 85% of days take one side. Payoff ratio unverified — see §1.1 |
+| 8 | Previous week H/L | unverified | Same mechanic, higher timeframe. No separate backtest found |
+| 9 | Asian range H/L | measured | Swept before London on 47% of days |
+| 10 | Session range sweep | structural | London range taken during NY |
+| 11 | Liquidity pool map | structural | Untapped swings where stops cluster |
+| 12 | Sweep detection | measured | Wick through + close back. Raw version won 8.2% of 733 — needs MSS |
+| 13 | Turtle Soup | measured | Failed breakout reversal. 33.5% WR over the 20-strategy study — marginal |
+| 14 | Judas Swing | measured | False move at London open. Negative expectancy standalone |
+
+### Imbalance — 20 points
+
+| # | Detector | Evidence | Note |
+|---|---|---|---|
+| 15 | FVG | measured | PF 1.18 on gold alone. Directional middle candle required |
+| 16 | FVG retest entry | measured | Entry at 50% of the gap |
+| 17 | Inverse FVG | unverified | Mitigated gap flips polarity. Taught widely, no result found |
+| 18 | Order block | measured | +36.8R with FVG, −7.1R without. Both definitions must agree |
+| 19 | Breaker block | unverified | Failed OB that flips. No standalone number |
+| 20 | Displacement candle | structural | Momentum confirmation after a sweep |
+| 21 | Nested FVG confluence | unverified | 15m inside 1H inside 4H. Plausible, unmeasured |
+
+### Timing — 10 points
+
+| # | Detector | Evidence | Note |
+|---|---|---|---|
+| 22 | Killzone classifier | measured | NY AM $23/hr vs London $14/hr |
+| 23 | London–NY overlap | measured | 25–30% of daily volume in 3 hours |
+| 24 | Silver Bullet window | measured | 10:00–11:00 NY. −0.07R in the 20-strategy study |
+| 25 | Power of 3 | measured | 35.5% WR, +0.002R. Indistinguishable from zero |
+| 26 | News blackout | structural | No entry ±15 min around high-impact USD releases |
+
+Detectors 24 and 25 are in the registry because they were tested and
+**failed**. They are recorded so nobody re-adds them later believing they
+were overlooked.
+
+### Statistical
+
+| # | Method | Evidence | Note |
+|---|---|---|---|
+| 27 | Monte Carlo path replay | structural | 1,000–10,000 draws from the instrument's own bars, plus fill latency (§3.10) |
+| 28 | Historical setup replay | structural | Same rule over the prior 60 sessions |
+| 29 | ATR normalisation | structural | Is this stop plausible for current volatility |
+| 30 | Per-source win rate | structural | Channel trust weight, learned from outcomes |
+| 31 | Account survival sim | structural | 30 days × 3 trades against a ratcheting drawdown floor |
+
+### Risk and execution — 15 points
+
+| # | Control | Evidence | Note |
+|---|---|---|---|
+| 32 | Dynamic position sizing | structural | Broker profit calc, floor to step, reject below minimum |
+| 33 | Reward-to-risk gate | measured | Reject < 1.2. Target 1.5 — 2R+ degrades win rate on gold |
+| 34 | Spread filter | measured | Relative: > 0.30 × ATR(M1) rejects |
+| 35 | DXY correlation | unverified | Gold inverse to the dollar. Directionally accepted, strength unmeasured |
+| 36 | Exposure cap and breakers | structural | Cascading tiers, cooldowns, concurrency limit |
+
+### Tested and excluded
+
+Not in the build. Recorded so the decision is not silently reversed.
+
+| Strategy | Result |
+|---|---|
+| RSI mean reversion | 33.0% WR, PF 0.98 over 261 trades |
+| EMA 9/21 crossover | 32.4% WR, PF 0.96 |
+| London killzone breakout | −0.0801R over 1,208 trades |
+| NY killzone breakout | −0.0698R over 1,217 trades |
+| Order block without FVG | 31.9% WR, −7.1R over 72 trades |
+| Raw sweep fade, no MSS | won 8.2% of 733 trades |
+| Volume-weighted OB scoring | MT5 reports tick volume, not traded volume |
+
+### Count
+
+36 detectors: 20 measured, 11 structural, 5 unverified.
+
+The five unverified ones (8, 17, 19, 21, 35) ship disabled. Enabling any of
+them requires a walk-forward run showing it adds expectancy over the
+36-detector baseline — not that it looks sensible.
