@@ -783,3 +783,14 @@ Not in the build. Recorded so the decision is not silently reversed.
 The five unverified ones (8, 17, 19, 21, 35) ship disabled. Enabling any of
 them requires a walk-forward run showing it adds expectancy over the
 36-detector baseline — not that it looks sensible.
+
+---
+
+## 12. Implementation
+
+This document records findings and the reasoning behind them. The
+implementable form — exact algorithms, conditions, thresholds, types and
+required tests — is [`SPEC.md`](SPEC.md).
+
+Where the two disagree, SPEC.md is authoritative: it is what the code is
+built against.
