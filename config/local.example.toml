@@ -30,4 +30,25 @@ poor_regime = 80
 
 [execution]
 dry_run = true
-demo_only = true
+
+# demo | live. Both are first-class code paths (SPEC 23.6) — this chooses
+# which credentials and server are used, nothing else.
+[environment]
+mode = "demo"
+
+[executor]
+kind = "playwright"          # playwright | fix | sim
+
+# Per-mode broker details. These are the secrets — never in the repo.
+[broker.demo]
+server = "M4Markets-MT5"
+login = "0000000"
+web_terminal_url = ""        # broker's MT5 web terminal
+
+[broker.live]
+server = "CMSPrime-Server"
+login = "0000000"
+web_terminal_url = ""
+
+[redis]
+url = "unix:///tmp/kairos-redis.sock"

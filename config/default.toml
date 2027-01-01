@@ -77,20 +77,45 @@ offpeak = 75
 poor_regime = 80
 
 [simulation]
-replays = 1000
+replays = 1000               # post-hoc, journalled for calibration (SPEC 22.3)
+fast_replays = 200           # in-path, only when no cached distribution fits
 seed = 19
 window = 2
 # Fill latency distribution, measured from real executions.
 # Defaults are estimates — replace with your own measurements.
-latency_mean_ms = 1500
-latency_std_ms = 400
+latency_mean_ms = 400        # warm browser; 1500 cold (SPEC 23.3)
+latency_std_ms = 150
+
+# Demo and live are both first-class. There is no code path that only ever
+# runs in one of them. Credentials, server and account id per mode live in
+# ~/.kairos/local.toml, never here.
+[environment]
+mode = "demo"                # demo | live
+
+[executor]
+kind = "playwright"          # playwright | fix | sim
+warm_deadline_ms = 2000      # order waits this long for WARM, then rejects
+heartbeat_seconds = 30
+headless = true
 
 [execution]
 dry_run = true               # validate and notify only
-demo_only = true             # live requires explicit override + confirmation
 reconcile_interval_seconds = 30
 max_retries = 3
 retry_backoff_factor = 2.0
+halt_file = "~/.kairos/HALT" # checked on the order path itself (SPEC 23.7)
+
+# Reject a signal whose price has run away before the order could be sent.
+# The only real defence against slow execution (SPEC 22.6).
+[staleness]
+entry_drift_usd = 2.0
+entry_drift_atr_ratio = 0.35
+max_state_age_seconds = 90   # precomputed state older than this is refused
+
+[redis]
+url = "unix:///tmp/kairos-redis.sock"   # falls back to redis://127.0.0.1:6379
+appendonly = true
+appendfsync = "everysec"
 
 [partial_exits]
 # [r_multiple, fraction_to_close]

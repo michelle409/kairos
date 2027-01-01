@@ -90,9 +90,36 @@ def test_sessions_are_valid_utc_hours(cfg: dict) -> None:
 
 def test_execution_defaults_to_safe(cfg: dict) -> None:
     """Shipping with live trading enabled would be a serious defect."""
-    e = cfg["execution"]
-    assert e["dry_run"] is True, "default config must not execute"
-    assert e["demo_only"] is True, "default config must not permit a live account"
+    assert cfg["execution"]["dry_run"] is True, "default config must not execute"
+    assert cfg["environment"]["mode"] == "demo", "default config must not point at a live account"
+
+
+def test_environment_modes_are_both_real(cfg: dict) -> None:
+    """A flag framing live as the exception produces a live path nobody tested (SPEC 23.6)."""
+    assert cfg["environment"]["mode"] in ("demo", "live")
+    assert "demo_only" not in cfg["execution"], "demo_only was removed; use environment.mode"
+
+
+def test_executor_is_pluggable(cfg: dict) -> None:
+    """Execution sits behind a Protocol so the broker can change without a rewrite (SPEC 23.1)."""
+    ex = cfg["executor"]
+    assert ex["kind"] in ("playwright", "fix", "sim")
+    assert ex["warm_deadline_ms"] > 0, "a cold executor must reject, not place late"
+    assert ex["heartbeat_seconds"] > 0
+
+
+def test_halt_file_is_outside_the_repo(cfg: dict) -> None:
+    """The kill switch must work when the process is wedged (SPEC 23.7)."""
+    halt = cfg["execution"]["halt_file"]
+    assert halt.startswith("~/"), "halt file must live outside the working tree"
+
+
+def test_staleness_gate_is_armed(cfg: dict) -> None:
+    """The only real defence against slow execution (SPEC 22.6)."""
+    st = cfg["staleness"]
+    assert st["entry_drift_usd"] > 0, "a zero drift gate lets every stale signal through"
+    assert st["entry_drift_atr_ratio"] > 0
+    assert st["max_state_age_seconds"] > 0
 
 
 def test_simulation_is_seeded(cfg: dict) -> None:
@@ -100,6 +127,7 @@ def test_simulation_is_seeded(cfg: dict) -> None:
     sim = cfg["simulation"]
     assert isinstance(sim["seed"], int)
     assert sim["replays"] >= 100
+    assert 0 < sim["fast_replays"] <= sim["replays"], "in-path pass must be cheaper than post-hoc"
 
 
 def test_latency_is_modelled(cfg: dict) -> None:

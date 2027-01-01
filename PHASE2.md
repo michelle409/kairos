@@ -1,0 +1,157 @@
+# Phase 2 — Core engine
+
+**Status: not started.**
+**Entry:** Phase 1 complete ✅
+**Read first:** [`PHASE1.md`](PHASE1.md), then [`SPEC.md`](SPEC.md).
+
+---
+
+## Goal
+
+Implement every detector in `SPEC.md`, the incremental `MarketState`, the
+scoring engine, the Monte Carlo simulator, the risk engine, the journal
+schema from [`LEARNING.md`](LEARNING.md), and the executor Protocol with
+its simulated implementation.
+
+No Telegram, no MT5, no network. Phase 2 takes bars in and produces a score
+and a sizing decision. Everything is testable offline.
+
+---
+
+## Exit criteria
+
+All seven must hold.
+
+1. Every detector in `SPEC.md` implemented, each with unit tests.
+2. **The no-repaint test in `SPEC.md` §1 passes.** Non-negotiable.
+3. **`incremental_matches_batch` in `SPEC.md` §22.2 passes.** An incremental
+   state that drifts from a batch rebuild invalidates every backtest.
+4. Monte Carlo reproducible: same seed, same input, identical output, on
+   both machines.
+5. Journal schema created, and every decision writes a complete row set —
+   signal, snapshot, component breakdown, decision.
+6. **All six `SimExecutor` scenarios in `SPEC.md` §23.2 pass**, and the
+   whole pipeline runs end to end on `SimExecutor` with no browser.
+7. `cargo clippy --workspace --all-targets -- -D warnings` clean,
+   `cargo test --workspace` green.
+
+---
+
+## Build order
+
+Each step is testable before the next. Do not work ahead.
+
+| # | Module | Gate |
+|---|---|---|
+| 1 | `kairos-core/model/` | types compile; Decimal round-trips through serde |
+| 2 | `kairos-core/detectors/swing.rs` | **the no-repaint test** |
+| 3 | `kairos-core/detectors/indicators.rs` | ATR matches a hand-computed fixture |
+| 4 | `kairos-core/detectors/structure.rs` | BOS/CHoCH on a crafted series |
+| 5 | `kairos-core/detectors/fvg.rs` | directional filter, mitigation, merge |
+| 6 | `kairos-core/detectors/liquidity.rs` | PDH/PDL, sweep, wick-from-body |
+| 7 | `kairos-core/detectors/orderblock.rs` | both definitions must agree |
+| 8 | `kairos-core/detectors/session.rs` | killzones, broker day boundary |
+| 9 | `kairos-core/detectors/regime.rs` | trending/ranging/volatile |
+| 10 | `kairos-core/sim/monte_carlo.rs` | seed determinism |
+| 11 | `kairos-core/sim/survival.rs` | account-level drawdown |
+| 12 | `kairos-core/scoring/` | hard rejects fire before scoring |
+| 13 | `kairos-risk/sizing.rs` | rejects below broker minimum |
+| 14 | `kairos-risk/reservation.rs` | concurrent signals cannot double-size |
+| 15 | `kairos-risk/breaker.rs` | cascading tiers, cooldowns |
+| 16 | `kairos-core/state/market_state.rs` | **`incremental_matches_batch` (§22.2)** |
+| 17 | `python/kairos/state/db.py` | journal schema, migrations, WAL pragmas, single-writer queue (`SPEC.md` §21.2–21.3) |
+| 18 | `kairos-py/` | Python imports and calls through |
+| 19 | `python/kairos/execution/base.py` | Protocol defined; `OrderIntent`/`Fill` round-trip from Rust without touching float |
+| 20 | `python/kairos/execution/sim.py` | **all six scenarios in §23.2** |
+| 21 | full pipeline on `SimExecutor` | bars + signal → score → size → fill → journal, in CI |
+
+**Step 2 is the one to get right.** Everything structural reads from swing
+detection. A repainting detector produces a backtest that cannot be
+reproduced live, and the failure is invisible until real money is on it.
+
+**Step 16 is new and easy to skip.** Scoring against a freshly built state
+works fine in a test and is wrong in production: the signal waits on a
+recompute it did not cause. Build the incremental state before the scorer
+depends on batch behaviour.
+
+**Steps 19–21 end the phase, not Phase 4.** `SimExecutor` has no network
+and no browser, so it belongs here — and building it now is what makes the
+rejection, partial-fill, slip and timeout paths testable at all. A demo
+account will never exercise them: it fills everything, instantly, at the
+quoted price.
+
+---
+
+## Test fixtures needed
+
+Hand-crafted series where the correct answer is known by construction, not
+by running the detector and accepting what it says.
+
+| Fixture | Purpose |
+|---|---|
+| `swings_alternating.json` | clean H/L/H/L, known indices |
+| `swings_clustered.json` | consecutive same-kind, tests the alternation pass |
+| `bos_bull.json` / `bos_bear.json` | the four-swing ordering |
+| `choch_bull.json` / `choch_bear.json` | inverted ordering |
+| `fvg_valid.json` | gap with directional middle candle |
+| `fvg_nondirectional.json` | gap whose middle candle is wrong — must **not** fire |
+| `fvg_mitigated.json` | gap later entered — must mark mitigated |
+| `sweep_clean.json` | wick through, close back |
+| `sweep_doji.json` | small body — wick-from-body must still measure correctly |
+| `ob_with_fvg.json` | both definitions agree — must fire |
+| `ob_without_fvg.json` | only swing definition — must **not** fire |
+| `xauusd_60d_m5.parquet` | real bars for Monte Carlo and the repaint test |
+| `exec_reject.json` | broker refuses — state must not change |
+| `exec_partial.json` | 0.01 requested, 0.004 filled |
+| `exec_slip.json` | fill $4 from intent — R recomputed from the fill |
+| `exec_timeout.json` | no response — must reconcile, never blind-retry |
+| `exec_orphan.json` | `positions()` returns one KAIROS does not know — must halt |
+| `exec_dup_fill.json` | same client id twice — must deduplicate |
+
+The negative fixtures matter as much as the positive ones. A detector that
+never declines is not a detector.
+
+---
+
+## Pitfalls
+
+Carried from the research. Each is a real defect found in a real repository.
+
+1. **Lookahead in swing detection.** `shift(-N)` reads the future. Confirm
+   after `lookback` bars close.
+2. **FVG on adjacent candles.** `low[i] > high[i-1]` is an ordinary gap.
+   The real condition spans three candles: `low[i] > high[i+2]`.
+3. **Equal-level tolerance as a percentage of dataset range.** Lookahead
+   and wrongly scaled — about $3 on 60 days of gold. Use `0.25 × ATR`.
+4. **Partial closes sized from the original position** rather than the
+   remaining one.
+5. **Sequential take-profit evaluation.** TP2 gated on TP1 having been
+   processed means a fast spike through both fills the second a tick late.
+6. **Rounding lot size up** when it falls below the minimum. Reject.
+7. **`f64` anywhere near money.** Decimal, throughout.
+8. **Scoring order blocks by volume.** MT5 reports tick count.
+9. **Unseeded RNG.** A non-reproducible simulation cannot be debugged.
+10. **Storing Decimal as SQLite `REAL`.** It is a double. Store `TEXT`.
+11. **Rate-limit state in process memory.** A restart resets it, which
+    disables the throttle during the crash-loop it exists to catch. Redis.
+12. **No single-instance lock.** Two machines on one account double-trade
+    at twice the intended risk, neither aware of the other (`SPEC.md` §21.6).
+13. **Incremental state drifting from a batch rebuild.** Silent, and it
+    makes the backtest and live disagree about the same bars. Test it.
+14. **Blind resend after a timeout.** If the connection drops before
+    confirmation, the order may already be live. Query by client id first
+    (`SPEC.md` §23.5).
+15. **Sizing from the intent rather than the fill.** A partial fill or a
+    slip means the position and its R are not what the risk engine
+    computed. Recompute from what actually filled.
+
+---
+
+## Not in this phase
+
+Telegram, MT5, Playwright, Redis, live position management, the backtest
+harness, any network call.
+
+Phase 2 takes bars and a signal and produces a score, a size, and a
+simulated fill — end to end, offline, deterministic. The only thing Phase 4
+then replaces is which `Executor` implementation is plugged in.

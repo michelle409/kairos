@@ -776,16 +776,27 @@ Each step is testable before the next begins.
 | 5 | `detectors/fvg.rs` | directional filter, mitigation, merge |
 | 6 | `detectors/liquidity.rs` | PDH/PDL, sweep, wick quality |
 | 7 | `detectors/orderblock.rs` | both definitions must agree |
-| 8 | `sim/monte_carlo.rs` | same seed ⇒ identical output |
-| 9 | `scoring/` | hard rejects fire before scoring |
-| 10 | `kairos-risk/` | sizing rejects below minimum |
-| 11 | `kairos-py/` | Python imports, calls through |
-| 12 | `python/parser/` | fixtures of real signal text |
-| 13 | `python/execution/` | paper mode only |
-| 14 | backtest harness | §18 in full |
+| 8 | `state/market_state.rs` | **`incremental_matches_batch` in §22.2** |
+| 9 | `sim/monte_carlo.rs` | same seed ⇒ identical output |
+| 10 | `scoring/` | hard rejects fire before scoring |
+| 11 | `kairos-risk/` | sizing rejects below minimum |
+| 12 | `kairos-py/` | Python imports, calls through |
+| 13 | `python/parser/` | fixtures of real signal text |
+| 14 | `python/execution/base.py` | Protocol defined, types round-trip |
+| 15 | `python/execution/sim.py` | **all six scenarios in §23.2** |
+| 16 | full pipeline on `SimExecutor` | end to end, no browser, in CI |
+| 17 | `python/execution/playwright.py` | warm/cold state machine, §23.3 |
+| 18 | backtest harness | §18 in full |
 
-Step 2 is the one to get right. Everything structural reads from it, and a
-repainting swing detector produces a backtest that cannot be reproduced live.
+Two steps carry the rest.
+
+**Step 2** — a repainting swing detector produces a backtest that cannot be
+reproduced live, and everything structural reads from it.
+
+**Steps 14–16 come before 17 deliberately.** The pipeline must run end to
+end against `SimExecutor` before a browser exists. Build Playwright first
+and the error paths — rejection, partial fill, slip, timeout — get written
+against a demo account that never exercises them.
 
 ---
 
@@ -803,3 +814,591 @@ breaker_blocks       = false
 nested_fvg           = false
 dxy_correlation      = false
 ```
+
+---
+
+## 21. Concurrency, rate limits and throughput
+
+Every external system has a ceiling. The ones that bind are not the ones
+people expect.
+
+### 21.1 Where the limits actually are
+
+| Stage | Limit | Binding? |
+|---|---|---|
+| Telegram intake | Telethon `FloodWaitError`, variable | **yes** |
+| Signal evaluation | ~20 µs against precomputed state (§22.2) | no |
+| Redis | 100k+ ops/sec | no |
+| Journal write | ~10–50k inserts/sec (WAL, SSD) | no |
+| MT5 Web execution | ~1 action/sec, serialised; 300 ms warm / 1.5 s cold (§23.3) | **yes** |
+| Telegram notify | 1 msg/sec per chat, ~30/sec global | **yes** |
+
+Evaluation and storage have orders of magnitude of headroom. Execution and
+Telegram do not.
+
+### 21.2 SQLite configuration
+
+Set on every connection, before any query:
+
+```sql
+PRAGMA journal_mode = WAL;        -- readers do not block the writer
+PRAGMA synchronous  = NORMAL;     -- fsync at checkpoints, not every commit
+PRAGMA busy_timeout = 5000;       -- wait 5s for a lock rather than failing
+PRAGMA foreign_keys = ON;
+```
+
+`journal_mode = WAL` is the important one. In the default rollback journal a
+reader blocks the writer, so the reconciliation loop reading open positions
+would stall a journal write.
+
+`synchronous = NORMAL` trades a theoretical loss of the last few commits on
+power failure for a large throughput gain. Acceptable: the broker is the
+source of truth, and startup rebuilds state from broker history anyway
+(§16.5).
+
+### 21.3 Connection handling
+
+No pool. Pools exist to amortise network handshakes, and there is no
+network here.
+
+```
+one write connection   owned by the journal writer task, long-lived
+read connections       created per reader task, closed after
+```
+
+Python's `sqlite3` connections are not safe to share across threads. Each
+async task that reads opens its own. All writes go through a single task fed
+by an `asyncio.Queue`, which makes write ordering deterministic and removes
+lock contention entirely.
+
+Journal writes must never block a trading decision. The queue is unbounded
+in normal operation and the writer drains it; if it exceeds 10,000 pending
+rows, log an error and drop *snapshot* rows first — they are the largest and
+the least load-bearing.
+
+### 21.4 Where limit state lives
+
+| Limit | Store | Reason |
+|---|---|---|
+| Order throttle | **Redis** | must survive a process restart |
+| Account instance lock | **Redis** | must be visible to another machine |
+| Telegram flood wait | in-process | transient, tied to one API call |
+| Browser execution lock | in-process | the browser belongs to this process |
+| Signal queue | **Redis** | already the queue |
+| Market state (§22.2) | in-process | rebuilt from bars on start |
+| Kill switch (§23.7) | **file** `~/.kairos/HALT` | must work when the process is wedged |
+
+The split is about what a restart must not erase — except the kill switch,
+which is a file precisely so that it survives the process being broken.
+
+### 21.5 Execution throttle
+
+Token bucket in front of every order submit and modify, **held in Redis**.
+
+```
+key          kairos:throttle:orders
+capacity     3
+refill       1 token per 20 s        -> 3/min sustained, burst of 3
+```
+
+Implemented as a Lua script so check-and-decrement is atomic:
+
+```lua
+-- KEYS[1] bucket, ARGV[1] now_ms, ARGV[2] capacity, ARGV[3] refill_ms
+local b = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(b[1]) or tonumber(ARGV[2])
+local ts     = tonumber(b[2]) or tonumber(ARGV[1])
+local gained = math.floor((tonumber(ARGV[1]) - ts) / tonumber(ARGV[3]))
+tokens = math.min(tonumber(ARGV[2]), tokens + gained)
+if tokens < 1 then return 0 end
+redis.call('HMSET', KEYS[1], 'tokens', tokens - 1, 'ts', ARGV[1])
+redis.call('EXPIRE', KEYS[1], 3600)
+return 1
+```
+
+**Redis, not in-process memory.** An in-process bucket resets on every
+start. A crash-restart loop — a bug submits orders, the process dies, it
+restarts, the bucket is full again — is exactly the runaway this exists to
+catch, and in-process state disables the safety net precisely when it is
+needed. Redis persists across restarts; the bucket does not.
+
+This is not performance tuning. The risk rules already cap activity at 2
+concurrent positions and 5 trades per day, so normal operation never
+approaches 3/min. The bucket catches bugs, not load.
+
+Exceeding the bucket is an **error**, not a wait: log it, alert on Telegram,
+and set `TradingState::Halted`. A system trying to trade faster than its own
+rules allow is malfunctioning, and queuing the requests would hide that.
+
+### 21.6 Single-instance lock
+
+**Two machines are expected to run KAIROS.** If both point at the same MT5
+account, both will act on the same signal and the account is double-traded
+at twice the intended risk, with neither instance aware of the other.
+
+Before any order, acquire an exclusive lease on the account:
+
+```
+key    kairos:account:{broker}:{login}:owner
+value  {hostname}:{pid}:{started_at}
+SET key value NX PX 30000          -- 30 s lease
+```
+
+Renewed every 10 s while running. Release on clean shutdown; the TTL covers
+an unclean one.
+
+- Lease held by this instance → trade normally.
+- Held by another → **do not trade.** Run in observe-only: evaluate, score,
+  journal everything, place nothing. Log the holder.
+- Cannot reach Redis → **do not trade.** An unverifiable lease is not a
+  lease.
+
+Two instances on *different* accounts is fine and needs no coordination —
+the key includes broker and login.
+
+The journal records `instance_id` on every decision, so a later question of
+which machine did what has an answer.
+
+### 21.7 Telegram intake
+
+Telethon raises `FloodWaitError` with a `seconds` field. Honour it exactly:
+
+```python
+except FloodWaitError as e:
+    log.warning("telegram flood wait", seconds=e.seconds)
+    await asyncio.sleep(e.seconds + 1)
+```
+
+Never retry sooner. Repeated violations escalate to longer bans, and a ban
+on the account means no signals at all.
+
+Intake is read-only and event-driven — the client receives updates rather
+than polling — so flood waits are rare. They appear mainly on history
+backfill at startup. Backfill is therefore limited to 100 messages per
+channel with a 1 second gap between channels.
+
+### 21.8 Telegram notifications
+
+Outbound is where flood limits actually bite, because a burst of rejections
+could trigger a message each.
+
+```
+per chat     1 msg/sec
+coalesce     rejections batched into one message every 60 s
+priority     fills, stop-outs and halts bypass the batch, sent immediately
+```
+
+A rejection is informational and can wait a minute. A fill cannot.
+
+### 21.9 Execution serialisation
+
+MT5 Web is a browser. Exactly one action at a time, enforced by a lock:
+
+```
+asyncio.Lock held for the whole submit → confirm → read-back cycle
+timeout 30 s; on timeout, reconcile before any retry (§3.7)
+```
+
+Parallel browser actions against one page interleave unpredictably and can
+produce a click landing on a re-rendered element. The lock is not a
+performance concern — it is correctness.
+
+### 21.10 Evaluation concurrency
+
+The Rust scorer is pure and has no shared state, so concurrent signals
+evaluate in parallel via `rayon`. Bounded at `num_cpus` to leave headroom
+for the browser and the event loop.
+
+A 20-signal burst evaluates in roughly 200 ms wall clock on 4 cores. The
+queue that matters is the execution one behind it, not this.
+
+### 21.11 Backpressure
+
+If signals arrive faster than they can be executed:
+
+```
+evaluate everything        — cheap, and the journal wants the record
+queue only what passes     — bounded at 5
+on overflow                — reject oldest with 'stale_queue', log, notify
+```
+
+A signal that has sat in a queue for thirty seconds is describing a price
+that no longer exists. Dropping it is correct; executing it late is not.
+
+---
+
+## 22. Hot path and latency budget
+
+Signals arrive rarely — tens per day, three concurrent at worst. KAIROS is
+not throughput-bound and never will be. It is **latency-bound on a single
+signal**, and the work that decides a trade should already be done before
+the signal arrives.
+
+### 22.1 Where the time actually goes
+
+Measured or estimated per signal, end to end:
+
+| Stage | Cost | Controllable? |
+|---|---|---|
+| Telegram delivery → Telethon | 100 ms – 2 s | no (network) |
+| Parse | < 1 ms | — |
+| Redis gates | ~0.3 ms (3 round trips) | yes → 22.4 |
+| Score 36 detectors over 500 bars | ~300–500 µs | yes → 22.2 |
+| Monte Carlo, 10k paths | 50–150 ms | yes → 22.3 |
+| **Order submit → fill (Playwright)** | **~1 500 ms cold** | yes → §23.3 |
+
+One stage is 90 % of everything under our control. Optimising the others
+without fixing execution is optimising noise. But all of them are cheap to
+fix and the variance matters as much as the mean, so all of them get fixed.
+
+### 22.2 Precomputed market state
+
+**Do not compute market structure when a signal arrives.** Maintain it
+incrementally on every bar close, when nothing is waiting.
+
+```rust
+pub struct MarketState {
+    pub as_of:        DateTime<Utc>,
+    pub last_bar:     u64,
+    pub swings:       SwingSet,
+    pub trend:        TrendState,
+    pub structure:    StructureState,   // BOS / CHoCH / MSS
+    pub fvgs:         Vec<Fvg>,         // unmitigated only
+    pub order_blocks: Vec<OrderBlock>,
+    pub liquidity:    LiquidityMap,     // PDH/PDL, equal levels, pools
+    pub indicators:   Indicators,       // ATR, ranges
+    pub regime:       Regime,
+    pub session:      Session,
+}
+```
+
+On each confirmed bar close: `state.advance(&bar)`. Detectors update
+in place. Nothing recomputes from scratch.
+
+On signal arrival, the scorer does **not** build this. It reads the current
+snapshot and evaluates *this signal's levels* against it.
+
+```
+before   O(bars × detectors)   ~400 µs, spiky
+after    O(detectors)          ~20 µs, flat
+```
+
+The mean improvement is not the point. The variance is: a signal landing
+mid-recompute must not wait on a recompute it did not cause.
+
+**Invariants.**
+
+- `MarketState` is only mutated by the bar-close task, never by a scorer.
+- Scorers receive `Arc<MarketState>` — an immutable snapshot. Concurrent
+  signals share one allocation and cannot race.
+- `advance()` must produce a state identical to a from-scratch build over
+  the same bars. This is a test, not an assumption:
+
+```rust
+#[test]
+fn incremental_matches_batch() {
+    for n in WARMUP..bars.len() {
+        let mut inc = MarketState::new();
+        for b in &bars[0..n] { inc.advance(b); }
+        let batch = MarketState::from_bars(&bars[0..n]);
+        assert_eq!(inc, batch);        // no drift, ever
+    }
+}
+```
+
+- A signal whose `state.as_of` is older than `max_state_age_seconds`
+  (default 90) is rejected with `stale_state`. A fast answer from a stale
+  picture is worse than no answer.
+
+### 22.3 Monte Carlo off the hot path
+
+At 50–150 ms, Monte Carlo becomes the largest in-path cost once execution
+is fixed. It does not belong there.
+
+Monte Carlo is a **calibration instrument**, not a gate. Its output tells
+you whether a threshold was well chosen; it does not need to arrive before
+the order does.
+
+```
+on bar close      run the full replay set against current state,
+                  cache the path distribution          (§13 unchanged)
+
+on signal         read the cached distribution.
+                  levels outside anything cached →
+                    200-path fast pass (~2 ms)
+
+after the order   full 10 000-path run, journalled for calibration
+```
+
+The scoring threshold decides the trade. Monte Carlo decides whether the
+threshold was right, and that answer is allowed to be late.
+
+`simulation.replays` in config now means the *post-hoc* count.
+`simulation.fast_replays` (default 200) is the in-path count.
+
+### 22.4 Redis access pattern
+
+Two changes, both free.
+
+**One round trip, not three.** Dedup, instance-lock check and throttle
+collapse into a single Lua script evaluated once per signal. Three
+sequential `await`s become one.
+
+**Unix socket, not TCP loopback.** Roughly 150 µs → 60 µs per round trip.
+
+```toml
+[redis]
+url = "unix:///tmp/kairos-redis.sock"   # fall back to redis://127.0.0.1:6379
+```
+
+Redis is not the bottleneck at any point. These are listed because they
+cost nothing, not because they matter much.
+
+### 22.5 Write-behind journaling
+
+The SQLite write must never sit on the order path.
+
+```
+decision made    → XADD kairos:journal  (Redis stream, ~50 µs)
+                 → return; order proceeds
+background       → drain stream → SQLite (§21.3 writer queue)
+```
+
+**One ordering rule that is not optional.** The *intent* record is written
+to Redis **before** the order leaves, the *fill* after. An order that fires
+with no prior intent record is a position you do not know you hold.
+
+Redis runs with `appendonly yes`, `appendfsync everysec`.
+
+**Dual-write reads. Never dual-write money.** The broker is the only source
+of truth for what positions exist. Redis holds what KAIROS *believes*, and
+belief is reconciled against the broker on every startup, every reconnect,
+and every `reconcile_interval_seconds`. A cache that disagrees with the
+broker about exposure is worse than no cache at all.
+
+### 22.6 Staleness gate
+
+Sits above the executor, so it applies identically to every implementation.
+
+Immediately before `place()`:
+
+```
+drift = |live_mid - signal.entry|
+
+drift > max(entry_drift_usd, entry_drift_atr_ratio × atr_m1)
+    → reject 'price_moved', journal, notify
+```
+
+Defaults: `entry_drift_usd = 2.0`, `entry_drift_atr_ratio = 0.35`.
+
+This is the only real defence against slow execution. A 1.5-second-old
+signal on a news spike describes a trade that no longer exists, and sizing
+computed against the old entry is wrong in both directions — the stop
+distance is not what the risk engine thought it was.
+
+### 22.7 Budget
+
+Target, with §22.2–22.5 applied:
+
+| | Current design | Target |
+|---|---|---|
+| Signal → decision | ~500 ms | **5–20 ms** |
+| Decision → order sent | ~1 500 ms | 300–400 ms (warm) |
+| Signal → confirmed fill | ~2 s | **~400 ms** |
+
+Everything except the last row is ours. The last row belongs to the
+browser, and §23 is about shrinking and containing it.
+
+---
+
+## 23. Execution layer
+
+### 23.1 The Executor protocol
+
+Rust never talks to a broker. Rust decides; Python executes. The boundary
+is a message, not a function call across the FFI.
+
+```python
+# python/kairos/execution/base.py
+from typing import Protocol
+from decimal import Decimal
+
+class Executor(Protocol):
+    async def place(self, intent: OrderIntent) -> Fill | Rejected: ...
+    async def modify(self, ticket: str, sl: Decimal, tp: Decimal) -> None: ...
+    async def close(self, ticket: str, lots: Decimal | None = None) -> Fill: ...
+    async def positions(self) -> list[Position]: ...
+    async def account(self) -> AccountState: ...
+    async def health(self) -> Health: ...
+```
+
+`OrderIntent`, `Fill`, `Rejected`, `Position`, `AccountState` are defined
+once in `kairos-core` and exposed through PyO3, so both sides agree on what
+an order is and Decimal never becomes float in transit.
+
+Three implementations, selected by config:
+
+```toml
+[executor]
+kind = "playwright"          # playwright | fix | sim
+```
+
+Nothing upstream of the Protocol knows which it got.
+
+### 23.2 SimExecutor — build this first
+
+`SimExecutor` implements the Protocol against a scripted tape. It exists
+because **demo accounts cannot test the paths most likely to hurt you.**
+
+A demo account fills everything, instantly, at the quoted price. So the
+code handling a partial fill, a rejection, or a $4 slip gets written, never
+runs, and executes for the first time on a live account with real money
+behind it.
+
+`SimExecutor` makes those paths testable today:
+
+| Scenario | Assert |
+|---|---|
+| Order rejected | state unchanged, reason journalled, no retry storm |
+| Partial fill (0.01 → 0.004) | position sized to what actually filled |
+| Slip $4 from entry | R recomputed from the real fill, not the intent |
+| Timeout, outcome unknown | reconcile before any resend; never blind retry |
+| `positions()` returns an unknown position | halt, do not guess |
+| Fill arrives twice for one client ID | deduplicated |
+
+It is also what lets the whole pipeline run end to end in CI with no
+browser, no broker and no network.
+
+Fills are deterministic under a seed, like §13.
+
+### 23.3 PlaywrightExecutor and the warm browser
+
+A cold page costs ~1 500 ms: launch, restore session, log in, select symbol,
+open the ticket, then four DOM operations. Only the last part is the order.
+
+Keep the page warm so only the last part remains.
+
+**State machine.** Orders are accepted in exactly one state.
+
+```
+COLD ──launch──> WARMING ──ready──> WARM
+  ^                                   │
+  └────────── heartbeat fails ────────┘
+```
+
+**Warming.** Persistent context, so the session survives a restart:
+
+```python
+ctx = await playwright.chromium.launch_persistent_context(
+    user_data_dir=Path.home() / ".kairos" / "browser" / account_id,
+    headless=True,
+    viewport={"width": 1440, "height": 900},
+)
+```
+
+`user_data_dir` lives under `~/.kairos/`, outside the repo, like every
+other credential. It is per-account: two accounts never share a profile.
+
+Then: load the terminal, log in if the session expired, select the symbol,
+open the order ticket, leave it open.
+
+**Staying warm.** Every 30 s, read the current bid/ask from the DOM. Two
+jobs: it prevents the session idling out, and it is the liveness check.
+
+> The heartbeat must never navigate. A navigation resets the ticket and
+> returns the page to cold without changing the reported state.
+
+**Placing.** Four DOM operations — volume, SL, TP, click — then read back
+the confirmation. Target 300–400 ms.
+
+**Going cold.** When the heartbeat fails, the state flips to COLD and
+`health()` reports it. An order arriving while not WARM **is not placed
+late**:
+
+```
+wait for WARM, deadline warm_deadline_ms (default 2000)
+    still not WARM → Rejected('executor_cold'), journal, notify
+```
+
+A missed trade is cheap. A trade placed four seconds late at a price that
+no longer exists is not. This is why it is a state machine and not a
+`try/except` around the click.
+
+§21.9's single-action lock is unchanged: one browser, one action at a time.
+
+### 23.4 FixExecutor — deferred, not designed away
+
+CMS Prime advertises FIX API access; it is pitched at institutional
+clients and the minimum deposit is unknown as of this writing. M4Markets
+offers cTrader, whose FIX and Open APIs are free to every account holder,
+but the live account is not at M4Markets.
+
+If either door opens, FIX replaces Playwright as **one file** behind the
+Protocol in §23.1 — ~30–80 ms per order instead of 300–400 ms, no browser,
+no DOM, real `ExecutionReport` confirmations instead of screen-scraping.
+
+Note for whoever implements it: cTrader FIX carries no account state and no
+historical bars. Bars and balance come from the Open API alongside it.
+
+Nothing in the rest of KAIROS changes. That is the entire reason the
+Protocol exists.
+
+### 23.5 Idempotency and reconciliation
+
+Only bites with real money, so it must be built before real money.
+
+**Every order carries a client-generated ID**, derived from the signal:
+
+```
+client_order_id = blake3(signal_id | side | entry | lots)[0:16]
+```
+
+If the connection drops before confirmation, **never resend blind.** Query
+by that ID first. If the broker has it, adopt the fill; if not, resend the
+same ID.
+
+**Reconcile on startup, on reconnect, and on a timer.** Read positions from
+the broker, compare to KAIROS's own state:
+
+- match → continue
+- broker has a position KAIROS does not → **halt**, notify, do not guess
+- KAIROS has a position the broker does not → journal as closed-externally,
+  notify, continue
+
+Halting on an unexplained position is deliberate. An automated system that
+invents an explanation for money it cannot account for is the failure mode
+that empties accounts.
+
+### 23.6 Environment
+
+Demo and live are **both first-class**. There is no code path that only
+ever executes in one of them.
+
+```toml
+[environment]
+mode = "demo"                # demo | live
+```
+
+Each mode carries its own credentials, server and account ID, all in
+`~/.kairos/local.toml`, never here. Switching is a config change, not a
+code change, and the live path is exercised in CI through `SimExecutor`
+configured as live.
+
+The former `demo_only` flag is removed. A flag framing live as the
+exception produces a live path that was never tested.
+
+### 23.7 Kill switch
+
+An in-process stop is useless when the process is the thing that is wrong.
+
+Before every `place()`, `modify()` and `close()`, check for a file:
+
+```
+~/.kairos/HALT
+```
+
+Present → refuse, log once, notify. Removing it resumes. The file is
+checked on the order path itself, not by the supervisor, so it works even
+when the main loop is wedged, and it works from a phone over SSH.
+
+`touch ~/.kairos/HALT` must stop trading within one order.
