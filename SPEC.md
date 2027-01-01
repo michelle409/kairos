@@ -1836,3 +1836,168 @@ fill comparison use the broker's own quote.
 **Resolve this with a 20-minute experiment in Phase 4**: open the web
 terminal under Playwright, log the WebSocket frames, read what is in them.
 Do not design around an assumed protocol.
+
+---
+
+## 26. Scaled entry across a signal range
+
+Most Telegram signals give an entry *range*, not a price: "buy gold
+3000–3004". KAIROS fills that range as a ladder of limit orders rather than
+one order at one price.
+
+Counting is **inclusive of both endpoints at $1 spacing**: 3000–3004 is
+five levels (3000, 3001, 3002, 3003, 3004), not four.
+
+### 26.1 The ladder
+
+```
+total_lots          from the risk engine (§16), unchanged
+span     = |range_high - range_low|
+fine_legs = floor(span / min_leg_spacing) + 1      // $1 default
+max_legs  = floor(total_lots / broker_min_lot)     // what risk affords
+n         = min(fine_legs, max_legs, max_ladder_legs)
+```
+
+| n | Meaning | Action |
+|---|---|---|
+| 0 | `total_lots < broker_min_lot` | **reject** `below_min_lot` — never round up (§16) |
+| 1 | only one minimum lot affordable | single order at the reference price (§26.2) |
+| ≥ 2 | ladder | `spacing = span / (n - 1)`, legs at `low + i × spacing` |
+
+Worked example, 3000–3004:
+
+```
+total_lots 0.05 -> max_legs 5, fine_legs 5, n = 5
+                   0.01 at 3000, 3001, 3002, 3003, 3004
+
+total_lots 0.03 -> max_legs 3, fine_legs 5, n = 3
+                   spacing = 4 / 2 = 2.00
+                   0.01 at 3000, 3002, 3004
+```
+
+When lots are scarce the legs spread across the **whole** range rather than
+clustering at one end. Spacing is derived, never fixed at $1 — a 3000–3030
+range on a $1,150 account is three legs $15 apart, not thirty-one legs.
+
+`max_ladder_legs` caps it regardless (default 8): past that the legs are
+smaller than the spread and the laddering is noise.
+
+### 26.2 Sizing reference — the worst price in the range
+
+Lot size is computed from the **worst** price in the range: the highest for
+a buy, the lowest for a sell.
+
+```
+buy  3000-3004, stop 2990:
+  reference 3004 -> stop distance 14 -> fewer lots
+  reference 3000 -> stop distance 10 -> more lots
+```
+
+Size off 3004 and fill at 3000, and actual risk comes in *under* budget.
+Size off 3000 and fill at 3004, and actual risk *exceeds* it. Only one of
+those errors is acceptable with real money.
+
+### 26.3 Remainder
+
+`total_lots / n` rarely divides into whole lot steps. Allocate in units of
+`broker_min_lot` rather than dividing and flooring, which strands size.
+
+```
+0.05 over 3 legs -> 5 units over 3 legs -> 2, 2, 1
+```
+
+Surplus units go to the legs nearest the **best** price — the favourable
+end of the range is where the signal's edge is assumed to be. Configurable
+to `near` if you would rather weight toward the legs most likely to fill.
+
+### 26.4 One R for the whole ladder
+
+Every leg carries the **same SL and TP**, computed once from the reference
+price in §26.2.
+
+R is not recomputed as fills arrive. This is deliberate: §23.1 requires SL
+and TP to be attached at submit and held broker-side, which is impossible
+if R is unknown until the last leg fills. A floating R would also mean
+moving TP orders on the broker every time a leg fills, with the TP
+potentially crossing the current price.
+
+Fixed SL and TP, known before the first order leaves.
+
+### 26.5 Partial deployment
+
+A ladder routinely fills in part. Price touches 3001 and runs; two legs
+fill, three do not.
+
+```
+planned    0.05 across 5 legs
+filled     0.02 across 2 legs
+```
+
+Three consequences, all mandatory:
+
+1. **Release the reservation.** The risk engine reserved for 0.05. The
+   unfilled 0.03 is returned when the legs are cancelled, or later signals
+   are blocked by exposure that does not exist (§16).
+2. **Average entry is of filled legs only.** Journalled per leg and in
+   aggregate. The position's real R is measured from the true average, even
+   though SL and TP were set from the reference.
+3. **Partial exits scale to what filled.** §17's TP1 at 40 % means 40 % of
+   0.02, never of 0.05. Sizing a partial close from the intended position
+   rather than the actual one is pitfall 4.
+
+### 26.6 Unfilled legs expire
+
+Resting limit orders outlive the setup that justified them. Price runs
+away, returns ninety minutes later, and fills a leg for a trade whose
+premise is long gone.
+
+Cancel every unfilled leg on the first of:
+
+```
+ladder_ttl_minutes          default 30
+the stop is hit on any filled leg
+the time stop fires          max_bars_hold, 30 M5 bars
+the structural premise breaks (CHoCH against the signal)
+```
+
+A ladder with no fills at TTL is journalled `ladder_expired_unfilled` — a
+distinct outcome from a rejection, and one worth counting: a source whose
+ranges never fill is telling you something.
+
+### 26.7 A ladder is one position, not n positions
+
+Both accounts are hedging accounts, so each filled leg is its own broker
+ticket. Counted naively, a five-leg ladder is five positions and blows
+through `max_concurrent_positions = 2` on the first signal.
+
+```rust
+pub struct LogicalPosition {
+    pub id:        PositionId,
+    pub signal_id: SignalId,
+    pub legs:      Vec<Leg>,      // one per broker ticket
+    pub planned:   Decimal,
+    pub filled:    Decimal,
+    pub avg_entry: Option<Decimal>,
+    pub sl: Decimal,
+    pub tp: Decimal,
+}
+```
+
+- `max_concurrent_positions` counts **logical** positions.
+- `max_total_lots` counts **filled** lots across all legs.
+- Reconciliation (§23.5) maps broker tickets back to legs. A ticket with no
+  matching leg is an orphan and halts, as before.
+
+### 26.8 Throttle
+
+§21.5 allows 3 orders with a refill of one per 20 s. A five-leg ladder
+would exhaust it on a single signal and halt the system for a malfunction
+that did not occur.
+
+**The throttle counts decisions, not orders.** One ladder consumes one
+token however many legs it contains. The bucket exists to catch a runaway
+loop, and a runaway loop submits repeated *decisions* — which this still
+catches.
+
+Leg submission has its own limit: `max_ladder_legs` (8), and the legs go
+out as one batch behind the §21.9 execution lock.
