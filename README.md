@@ -138,7 +138,7 @@ working tree. See [`config/README.md`](config/README.md).
 Requires Python 3.11+, Rust 1.75+, Redis. macOS and Linux.
 
 ```bash
-git clone https://github.com/YOURNAME/kairos.git && cd kairos
+git clone https://github.com/michelle409/kairos.git && cd kairos
 git config core.hooksPath .githooks     # secret scanner — do this first
 ./scripts/setup.sh
 ```
