@@ -117,6 +117,65 @@ url = "unix:///tmp/kairos-redis.sock"   # falls back to redis://127.0.0.1:6379
 appendonly = true
 appendfsync = "everysec"
 
+# Bars live in process memory, not Redis (SPEC 22.8). ~1.5 MB total, so
+# retain is ~3x each detector's minimum rather than anything tight.
+# min = bars required before that timeframe is Ready; below it, the warmup
+# gate refuses to trade.
+[timeframes.m1]
+retain = 720
+min = 100
+[timeframes.m5]
+retain = 2880
+min = 200
+[timeframes.m15]
+retain = 960
+min = 200
+[timeframes.h1]
+retain = 720
+min = 200
+[timeframes.h4]
+retain = 360
+min = 100
+[timeframes.d1]
+retain = 120
+min = 10
+
+[cache]
+dir = "~/.kairos/cache"      # parquet backfill, so a cold start isn't 12k bars
+monte_carlo_days = 60
+
+# Redis Streams with consumer groups — not RabbitMQ (SPEC 24.3).
+# Signals are never retried: a stale signal re-entered is a trade that
+# stopped being valid while the retry waited.
+[queues]
+maxlen = 10000
+signals_attempts = 1         # then DLQ. Deliberate — see SPEC 24.4
+journal_attempts = 10
+outcomes_attempts = 10
+backoff_initial_ms = 100
+backoff_max_ms = 60000
+
+[recovery]
+max_backfill_bars = 200      # larger gap: invalidate the timeframe, rebuild
+feed_watchdog_seconds = 10
+shutdown_deadline_seconds = 10
+
+# One tick stream in, every timeframe derived from it (SPEC 25.1).
+# Six separate pollers would let the timeframes disagree.
+[ingestion]
+tick_source = "websocket"    # websocket | dom_poll | external
+synthesize_empty_bars = true # a quiet minute is a bar, not a gap (SPEC 25.3)
+close_on_clock = true        # never wait for a tick to close a bar (SPEC 25.2)
+dom_poll_ms = 250            # only used when tick_source = "dom_poll"
+
+# Gold: ~Sun 22:00 UTC to Fri 22:00 UTC, plus broker holidays. A gap inside
+# a closure is expected, not a fault (SPEC 25.4). Without this every
+# timeframe invalidates and rebuilds each Monday.
+[calendar]
+path = "~/.kairos/calendar.toml"
+week_open_utc = "Sun 22:00"
+week_close_utc = "Fri 22:00"
+
 [partial_exits]
 # [r_multiple, fraction_to_close]
 tp1 = [1.0, 0.40]

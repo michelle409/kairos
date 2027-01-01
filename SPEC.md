@@ -1056,19 +1056,30 @@ fix and the variance matters as much as the mean, so all of them get fixed.
 **Do not compute market structure when a signal arrives.** Maintain it
 incrementally on every bar close, when nothing is waiting.
 
+State is **per timeframe**, with derived fields on top. Trend reads H1,
+structure reads M5, PDH/PDL reads D1 and the spread filter reads M1 — a
+single flat struct cannot hold them.
+
 ```rust
-pub struct MarketState {
-    pub as_of:        DateTime<Utc>,
-    pub last_bar:     u64,
+pub struct TimeframeState {
+    pub tf:           Timeframe,
+    pub bars:         RingBuffer<Candle>,
     pub swings:       SwingSet,
-    pub trend:        TrendState,
     pub structure:    StructureState,   // BOS / CHoCH / MSS
     pub fvgs:         Vec<Fvg>,         // unmitigated only
     pub order_blocks: Vec<OrderBlock>,
-    pub liquidity:    LiquidityMap,     // PDH/PDL, equal levels, pools
     pub indicators:   Indicators,       // ATR, ranges
-    pub regime:       Regime,
-    pub session:      Session,
+    pub status:       TfStatus,         // Warming | Ready | Invalid
+}
+
+pub struct MarketState {
+    pub as_of:     DateTime<Utc>,
+    pub tfs:       EnumMap<Timeframe, TimeframeState>,
+    pub trend:     TrendState,      // derived from H1 (§2)
+    pub liquidity: LiquidityMap,    // derived from D1 + intraday
+    pub regime:    Regime,          // derived from M5
+    pub session:   Session,
+    pub warmup:    WarmupStatus,
 }
 ```
 
@@ -1209,6 +1220,81 @@ Target, with §22.2–22.5 applied:
 Everything except the last row is ours. The last row belongs to the
 browser, and §23 is about shrinking and containing it.
 
+### 22.8 Timeframes, retention and warmup
+
+Six timeframes. Retention is roughly 3× each detector's minimum, because
+the whole cache is under a megabyte and there is no reason to be tight.
+
+| TF | Read by | Min | Retain | Span |
+|---|---|---|---|---|
+| M1 | spread/ATR filter, sweep wick quality | 100 | 720 | 12 h |
+| M5 | swings, BOS/CHoCH, FVG, order blocks, regime, time stop | 200 | 2 880 | ~10 trading days |
+| M15 | intermediate structure, nested FVG (disabled) | 200 | 960 | ~10 trading days |
+| H1 | trend state §2 | 200 | 720 | ~6 weeks |
+| H4 | higher-timeframe bias | 100 | 360 | ~12 weeks |
+| D1 | PDH/PDL, PWH/PWL, session reset | 10 | 120 | ~5.5 months |
+
+**5 760 candles.** At 96 bytes each — timestamp, four Decimals, tick volume
+— about 540 KB, plus ~100 KB of derived state. The Monte Carlo pool is
+separate: 60 calendar days of M5, ~11 900 bars stored as OHLC ratios per
+§13, about 800 KB.
+
+**Under 1.5 MB in process memory.** Not Redis. Detectors read contiguous
+slices (`bars[i-lookback..=i]`), which in RAM is a pointer offset and
+through Redis is a range query plus thousands of deserialisations per bar
+close. Redis holds coordination state that must survive a restart (§21.4);
+bars are re-fetchable from the broker in seconds, so they fail that test.
+
+Each machine holds its own copy. Sharing through Redis would mean paying
+serialisation on every read to avoid a one-time startup fetch.
+
+**Disk cache.** The 60-day backfill persists to `~/.kairos/cache/*.parquet`
+and is topped up incrementally. A cold start reads the file and fetches
+only the tail, rather than pulling 12 000 bars from the broker every time.
+
+#### Warmup gate
+
+On a cold start M1 and M5 backfill in seconds, but 200 H1 bars is six weeks
+of history and D1 needs months. Until **every** timeframe reaches its
+minimum, trend and liquidity are meaningless.
+
+```
+any tf.status != Ready  ->  reject 'warmup_incomplete'
+```
+
+Distinct from `stale_state`: that means the data stopped arriving, this
+means it never fully arrived. Without this gate a freshly restarted process
+scores signals against a trend computed from twenty H1 bars and reports
+full confidence.
+
+#### Cross-timeframe repaint
+
+An H1 bar closes once an hour; M5 closes twelve times inside it. A signal
+at 14:20 must read the H1 bar that **closed** at 14:00, never the one still
+forming at 14:00–15:00.
+
+Using the forming bar is lookahead across timeframes — the same defect
+class the research found in the popular SMC library, at a different seam.
+The no-repaint test in §1 is single-timeframe and does **not** catch it.
+
+```rust
+#[test]
+fn higher_tf_never_reads_a_forming_bar() {
+    for t in timestamps {
+        let state = MarketState::at(t);
+        for tf in Timeframe::all() {
+            let last = state.tfs[tf].bars.last().unwrap();
+            // the bar must have CLOSED at or before t
+            assert!(last.ts + tf.duration() <= t,
+                    "{tf:?} exposed a forming bar at {t}");
+        }
+    }
+}
+```
+
+`RingBuffer::push` only accepts closed bars. A forming bar is held in a
+separate `forming: Option<Candle>` field that detectors cannot reach.
+
 ---
 
 ## 23. Execution layer
@@ -1235,6 +1321,34 @@ class Executor(Protocol):
 `OrderIntent`, `Fill`, `Rejected`, `Position`, `AccountState` are defined
 once in `kairos-core` and exposed through PyO3, so both sides agree on what
 an order is and Decimal never becomes float in transit.
+
+#### Stops are broker-side. Always.
+
+`OrderIntent` carries `sl` and `tp`, and **both are attached at submit and
+held on the broker's server.** Never tracked in process memory, never
+applied by a follow-up call that could fail.
+
+```rust
+pub struct OrderIntent {
+    pub client_order_id: String,
+    pub side:   Side,
+    pub lots:   Decimal,
+    pub sl:     Decimal,    // required — no Option
+    pub tp:     Decimal,    // required — no Option
+    ...
+}
+```
+
+`sl` is not `Option<Decimal>`. An order without a stop is unrepresentable,
+so it cannot be placed by mistake.
+
+This is what makes every failure in §24 survivable. If KAIROS held the stop
+in memory and the process died — lid closed, wifi dropped, OOM kill — there
+would be an open gold position with no stop on it, overnight. The broker
+holds the risk, not the process.
+
+The trailing logic in §17 **moves** a stop that already exists. It is never
+the only thing keeping one.
 
 Three implementations, selected by config:
 
@@ -1402,3 +1516,323 @@ checked on the order path itself, not by the supervisor, so it works even
 when the main loop is wedged, and it works from a phone over SSH.
 
 `touch ~/.kairos/HALT` must stop trading within one order.
+
+---
+
+## 24. Resilience and recovery
+
+### 24.1 What survives what
+
+Three failures get conflated. They have different answers.
+
+| Breaks | Bars | Open position | Response |
+|---|---|---|---|
+| Process restarts | lost → re-fetch | broker holds it | reconcile, re-warm, **no trading until warm** |
+| Feed drops, process alive | **gap** | fine | detect, backfill, invalidate if unfillable |
+| Machine dies | lost | broker holds it | other instance takes the lease after TTL, reconciles |
+
+Losing 650 KB of candles is a non-event. An open position with no stop is
+not — which is why §23.1 puts the stop on the broker.
+
+### 24.2 Bar feed gaps
+
+The feed drops for three minutes, reconnects, and `advance()` is called
+with the next bar that arrives. The ring buffer now has a hole.
+
+Every lookback window spanning that hole is silently wrong: an ATR over
+"14 bars" that are seventeen minutes apart, a swing that looks confirmed
+because the bars which would have invalidated it never came. Nothing
+throws, and the backtest never reproduces it, because the backtest has
+contiguous data.
+
+```rust
+pub fn advance(&mut self, bar: &Candle) -> Result<(), GapError> {
+    let expected = self.bars.last().ts + self.tf.duration();
+    if bar.ts != expected {
+        return Err(GapError { expected, got: bar.ts });
+    }
+    ...
+}
+```
+
+On `GapError`:
+
+```
+gap spans a known market closure -> expected, continue (§25.4)
+gap <= max_backfill_bars         -> fetch the range, replay in order, continue
+gap >  max_backfill_bars         -> tf.status = Invalid
+backfill fails                   -> tf.status = Invalid
+
+Invalid -> rebuild that timeframe from scratch, warmup gate applies
+```
+
+Default `max_backfill_bars = 200`. Never splice a non-contiguous bar.
+
+**Two things make this rule workable rather than self-defeating.**
+
+*Empty bars are synthesized, not skipped.* A minute with no ticks still
+produces an M1 bar — OHLC all equal to the previous close, volume 0.
+Without it this check fires on every quiet minute overnight and invalidates
+the timeframe. The aggregator owns this (§25.3).
+
+*The calendar is consulted before the gap is judged.* Gold closes Friday
+~22:00 UTC and reopens Sunday ~22:00 — a 47-hour gap, far past
+`max_backfill_bars`. Treated naively, every timeframe would invalidate and
+rebuild each Monday. A gap spanning a known closure is expected and the
+sequence continues across it (§25.4).
+
+### 24.3 Queues — Redis Streams, not a message broker
+
+Three things need durable queues. **None of them are bars** (§24.4).
+
+| Stream | Producer | Consumer | Why durable |
+|---|---|---|---|
+| `kairos:signals` | Telethon listener | evaluator | unrepeatable — Telegram will not resend |
+| `kairos:journal` | decision and order path | SQLite writer | write-behind; rows must not vanish |
+| `kairos:outcomes` | executor | position manager, journal | a lost fill is a position with unknown basis |
+| `kairos:dlq` | any consumer, after its retry budget | a human | needs eyes |
+
+**Redis Streams with consumer groups**, not RabbitMQ, Kafka or SQS.
+
+`XADD` → `XREADGROUP` → `XACK`. An entry that is read but never acked
+stays in the Pending Entries List; `XAUTOCLAIM` recovers it on restart.
+**That is the retry queue** — no separate machinery, no second daemon.
+
+Not pub/sub (fire and forget, nothing persists). Not lists (`LPUSH`/`BRPOP`
+has no ack, so popping and then crashing loses the entry).
+
+RabbitMQ would mean a second broker to install, supervise and keep alive on
+a laptop, with an Erlang VM and ~100 MB of RAM, to move roughly a hundred
+messages a day across three queues. Redis is already in the stack for the
+throttle and the lease. Volume here is three orders of magnitude below the
+point where a dedicated broker earns its keep.
+
+```
+MAXLEN ~ 10000 per stream, trimmed on write
+appendonly yes, appendfsync everysec        (§22.4)
+```
+
+**These queues are not for throughput.** There is none. They exist so that
+"what was in flight when it died?" has an answer.
+
+### 24.4 Retry policy, and why it inverts for signals
+
+Usual practice is to retry the message. For one of these streams that is
+actively dangerous.
+
+| Stream | Attempts | Backoff | Then |
+|---|---|---|---|
+| `kairos:signals` | **1** | none | DLQ with reason |
+| `kairos:journal` | 10 | exponential, 100 ms → 60 s | DLQ + alert |
+| `kairos:outcomes` | 10 | exponential, 100 ms → 60 s | DLQ + **immediate** alert |
+
+**Signals are never retried.** A signal that failed to evaluate thirty
+seconds ago describes a price that no longer exists; retrying it risks
+entering a trade that stopped being valid while the retry was waiting. This
+holds even when the failure was pure infrastructure — a Redis blip does not
+make the signal fresh again. It goes to the DLQ with its reason, journalled.
+
+**Journal rows and outcomes are retried hard.** Both are idempotent — keyed
+by `client_order_id` or `signal_id` plus row type — and neither is time
+sensitive. Losing them is the only failure mode, so retry until it lands.
+
+The rule: **retry what is idempotent and timeless; dead-letter immediately
+whatever is time-sensitive.**
+
+Outcomes have a backstop the others do not. Even if an outcome record is
+lost entirely, reconciliation (§23.5) rediscovers the position against the
+broker within `reconcile_interval_seconds`. The stream is belt and braces,
+not the only path.
+
+### 24.5 Missed signals
+
+Signals that arrived while KAIROS was down are fetched on reconnect,
+journalled as `missed_while_down`, and **not traded**. The staleness gate
+(§22.6) would reject them anyway; making it an explicit reason means the
+journal shows what was missed rather than leaving a silent hole in the
+record.
+
+### 24.6 Graceful shutdown
+
+On SIGTERM, in order:
+
+1. stop accepting new signals
+2. **finish any in-flight order** — never abandon mid-submit; that is the
+   idempotency problem in §23.5 created deliberately
+3. drain the journal queue to SQLite
+4. persist the bar tail to the parquet cache
+5. **release the Redis lease explicitly**, so the other machine takes over
+   in under a second instead of waiting out the 30 s TTL
+6. exit
+
+Deadline 10 s, then hard exit.
+
+On SIGKILL, power loss or a closed lid, every one of those is covered by
+something else: the lease by its TTL, the journal by the Redis stream
+(which is why intent is written *before* the order, §22.5), the bars by
+re-fetch, the position by broker-side stops.
+
+**The graceful path is an optimisation, never a requirement.** If crashing
+loses something the clean path would have saved, the design is wrong.
+
+### 24.7 Supervision
+
+Cron is the wrong tool for almost all of this.
+
+| Need | Mechanism | Why not cron |
+|---|---|---|
+| Feed health | in-process watchdog, 10 s | cron's floor is 60 s |
+| Reconciliation | existing 30 s timer | same |
+| Journal drain | continuous task | not periodic |
+| Process restart | **launchd `KeepAlive`** | cron cannot supervise; a "is it running" job races a restart |
+| Parquet compaction, journal rollup | daily launchd job | genuinely periodic — the one real fit |
+
+`launchd` restarts the process; the warmup gate (§22.8) then stops it
+trading on half-built state, and reconciliation (§23.5) stops it trading on
+a position it does not recognise. A restart loop therefore trades nothing,
+which is the correct behaviour.
+
+### 24.8 The crash test
+
+Phase 4 does not exit until this passes, run against `SimExecutor`:
+
+```
+1. open a position
+2. SIGKILL the process mid-hold
+3. restart
+4. assert: position rediscovered by reconciliation
+5. assert: stop and target still live on the broker
+6. assert: no duplicate order placed
+7. assert: journal shows the intent, the fill, and the gap
+8. assert: no trading until every timeframe is Ready
+```
+
+Step 5 is the one that matters. If it fails, nothing else in this section
+is worth anything.
+
+
+---
+
+## 25. Bar ingestion and aggregation
+
+§22.8 says what the cache holds. This says who fills it.
+
+### 25.1 One writer, one cascade
+
+Six timeframes are **not** six pollers. Polling each separately lets them
+disagree: M5 fetched at 14:05:02 and M1 at 14:05:04 need not be the same
+five bars, and then H1 trend can contradict the M5 bars underneath it while
+each timeframe is individually correct and no test fails.
+
+One tick stream in, everything derived from it.
+
+```
+tick source
+    |  Tick { ts, bid, ask }
+BarAggregator            <- single task, sole writer of MarketState
+    |
+    M1 close  -> advance(M1)
+      every 5 -> close M5  -> advance(M5)
+        every 3 -> close M15 -> advance(M15)
+          every 4 -> close H1  -> advance(H1)
+            every 4 -> close H4  -> advance(H4)
+              at session_reset_hour -> close D1 -> advance(D1)
+    |
+MarketState -> Arc snapshot -> scorers (read-only, lock-free)
+```
+
+M5 *is* the five M1 bars held in memory, by construction. Cross-timeframe
+disagreement becomes unrepresentable rather than merely unlikely.
+
+The aggregator is the only writer. Scorers take an `Arc<MarketState>`
+snapshot, so concurrent signals share one allocation and the read path
+takes no locks (§22.2).
+
+D1 closes at `sessions.session_reset_hour` (default 20 UTC) — the broker
+day boundary, not midnight.
+
+### 25.2 Closes are driven by the clock
+
+A bar that closes only when the next tick arrives stalls the cascade in a
+quiet market. Gold at 03:00 UTC is quiet: few ticks, wide spread, nothing
+wrong. `as_of` would stop advancing, `max_state_age_seconds` would trip at
+90 s, and KAIROS would reject signals for staleness in a market that is
+working fine.
+
+**A timer fires each bar close on schedule. Ticks only fill the bar.** The
+14:23 M1 bar closes at 14:24:00 whether or not anything traded.
+
+### 25.3 Empty bars
+
+No ticks in a minute still produces a bar:
+
+```
+open = high = low = close = previous close
+volume = 0
+```
+
+This is what keeps §24.2 from firing on every quiet minute. A feed that
+omits empty bars is normalised here, not passed through.
+
+An empty bar is still a real bar for every detector. ATR treats it as zero
+range, which is correct — nothing moved.
+
+### 25.4 Market calendar
+
+Gold trades roughly Sunday 22:00 UTC to Friday 22:00 UTC, with broker
+holidays on top. Closures are **expected gaps**, not errors.
+
+```rust
+pub trait Calendar {
+    fn is_open(&self, t: DateTime<Utc>) -> bool;
+    fn expected_bars_between(&self, tf: Timeframe,
+                             a: DateTime<Utc>, b: DateTime<Utc>) -> usize;
+}
+```
+
+`advance()` consults the calendar before raising `GapError`. A gap whose
+missing bars all fall inside a closure is not a gap.
+
+The calendar is broker-specific — trading hours differ, and holidays more
+so. It lives in `~/.kairos/calendar.toml`, refreshed from observed data: if
+bars consistently stop appearing at a given time, that is the real session
+boundary regardless of what the broker's website says.
+
+### 25.5 Startup
+
+```
+1. read ~/.kairos/cache/*.parquet          (§22.8 disk cache)
+2. fetch the tail from the broker, per timeframe
+3. replay into the aggregator in timestamp order
+4. warmup gate clears when every tf.status == Ready   (§22.8)
+5. subscribe to the live tick stream
+6. only now may a signal be scored
+```
+
+Steps 4 and 6 are the point. A restarted process must not score anything
+against half-built state.
+
+### 25.6 Tick source — unresolved
+
+The warm browser reads bid/ask off the DOM every 30 s as a heartbeat
+(§23.3). That is nowhere near enough to build M1 bars.
+
+| Route | Assessment |
+|---|---|
+| Intercept the terminal's WebSocket (`page.on("websocket")`) | preferred, if the frames parse — format unknown |
+| High-frequency DOM polling | works, fragile, terminal may throttle its own render |
+| Separate free bar feed, broker for execution only | fallback, with the caveat below |
+
+**The caveat on route 3.** Yahoo's `GC=F` is gold *futures*, not the
+broker's spot XAUUSD. They differ by the basis, typically a few dollars.
+Tolerable for structure detection, where swings and gaps are relative.
+**Not** tolerable for the staleness gate (§22.6) or fill comparison, which
+would be measuring a different instrument's price against the signal's
+entry and rejecting or passing trades on pure basis.
+
+Under any route: structure may come from elsewhere, the staleness gate and
+fill comparison use the broker's own quote.
+
+**Resolve this with a 20-minute experiment in Phase 4**: open the web
+terminal under Playwright, log the WebSocket frames, read what is in them.
+Do not design around an assumed protocol.

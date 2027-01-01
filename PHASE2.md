@@ -32,6 +32,8 @@ All seven must hold.
    signal, snapshot, component breakdown, decision.
 6. **All six `SimExecutor` scenarios in `SPEC.md` §23.2 pass**, and the
    whole pipeline runs end to end on `SimExecutor` with no browser.
+   `higher_tf_never_reads_a_forming_bar` (§22.8) passes, and `advance()`
+   rejects a non-contiguous bar (§24.2).
 7. `cargo clippy --workspace --all-targets -- -D warnings` clean,
    `cargo test --workspace` green.
 
@@ -58,23 +60,26 @@ Each step is testable before the next. Do not work ahead.
 | 13 | `kairos-risk/sizing.rs` | rejects below broker minimum |
 | 14 | `kairos-risk/reservation.rs` | concurrent signals cannot double-size |
 | 15 | `kairos-risk/breaker.rs` | cascading tiers, cooldowns |
-| 16 | `kairos-core/state/market_state.rs` | **`incremental_matches_batch` (§22.2)** |
-| 17 | `python/kairos/state/db.py` | journal schema, migrations, WAL pragmas, single-writer queue (`SPEC.md` §21.2–21.3) |
-| 18 | `kairos-py/` | Python imports and calls through |
-| 19 | `python/kairos/execution/base.py` | Protocol defined; `OrderIntent`/`Fill` round-trip from Rust without touching float |
-| 20 | `python/kairos/execution/sim.py` | **all six scenarios in §23.2** |
-| 21 | full pipeline on `SimExecutor` | bars + signal → score → size → fill → journal, in CI |
+| 16 | `kairos-core/state/calendar.rs` | a weekend gap is expected, not an error (§25.4) |
+| 17 | `kairos-core/state/aggregator.rs` | one tick stream → six timeframes; empty bars synthesized (§25.1–25.3) |
+| 18 | `kairos-core/state/ring.rs` | rejects a non-contiguous bar with `GapError` (§24.2) |
+| 19 | `kairos-core/state/market_state.rs` | **`incremental_matches_batch` (§22.2)** and **`higher_tf_never_reads_a_forming_bar` (§22.8)** |
+| 20 | `python/kairos/state/db.py` | journal schema, migrations, WAL pragmas, single-writer queue (`SPEC.md` §21.2–21.3) |
+| 21 | `kairos-py/` | Python imports and calls through |
+| 22 | `python/kairos/execution/base.py` | Protocol defined; `OrderIntent`/`Fill` round-trip from Rust without touching float |
+| 23 | `python/kairos/execution/sim.py` | **all six scenarios in §23.2** |
+| 24 | full pipeline on `SimExecutor` | bars + signal → score → size → fill → journal, in CI |
 
 **Step 2 is the one to get right.** Everything structural reads from swing
 detection. A repainting detector produces a backtest that cannot be
 reproduced live, and the failure is invisible until real money is on it.
 
-**Step 16 is new and easy to skip.** Scoring against a freshly built state
+**Step 19 is new and easy to skip.** Scoring against a freshly built state
 works fine in a test and is wrong in production: the signal waits on a
 recompute it did not cause. Build the incremental state before the scorer
 depends on batch behaviour.
 
-**Steps 19–21 end the phase, not Phase 4.** `SimExecutor` has no network
+**Steps 22–24 end the phase, not Phase 4.** `SimExecutor` has no network
 and no browser, so it belongs here — and building it now is what makes the
 rejection, partial-fill, slip and timeout paths testable at all. A demo
 account will never exercise them: it fills everything, instantly, at the
@@ -144,6 +149,39 @@ Carried from the research. Each is a real defect found in a real repository.
 15. **Sizing from the intent rather than the fill.** A partial fill or a
     slip means the position and its R are not what the risk engine
     computed. Recompute from what actually filled.
+16. **Splicing a bar across a feed gap.** Silent, and it corrupts every
+    lookback window spanning the hole — an ATR over bars that aren't
+    evenly spaced, a swing confirmed because its invalidating bars never
+    arrived. `advance()` must reject a non-contiguous bar (`SPEC.md` §24.2).
+17. **A forming higher-timeframe bar reaching a detector.** The §1
+    no-repaint test is single-timeframe and will not catch it. An H1 bar
+    is readable only once it has closed (`SPEC.md` §22.8).
+18. **`sl` as `Option<Decimal>`.** An order without a stop must be
+    unrepresentable, not merely discouraged. Stops are broker-side and
+    attached at submit (`SPEC.md` §23.1).
+19. **Trading before warmup completes.** A restarted process will happily
+    score against a trend built from twenty H1 bars and report full
+    confidence (`SPEC.md` §22.8).
+20. **Closing a bar only when the next tick arrives.** Gold at 03:00 is
+    quiet, not broken. The cascade stalls, `as_of` freezes, and the
+    staleness gate rejects signals in a working market. Close on the
+    clock (`SPEC.md` §25.2).
+21. **Skipping empty bars.** A minute with no ticks must still produce a
+    bar, or §24.2's contiguity check invalidates the timeframe every
+    quiet minute overnight (`SPEC.md` §25.3).
+22. **No market calendar.** A weekend is a 47-hour gap. Without a
+    calendar every timeframe invalidates and rebuilds each Monday
+    (`SPEC.md` §25.4).
+23. **Polling each timeframe separately.** They drift out of agreement
+    and nothing fails — H1 trend can contradict the M5 bars beneath it
+    while both are individually correct. Derive all six from one tick
+    stream (`SPEC.md` §25.1).
+24. **An uncommitted `Cargo.lock`.** Exit criterion 4 requires Monte Carlo
+    to produce identical output on both machines. Without a committed lock
+    file, CI and each Mac resolve their own dependency versions, and a
+    different `rust_decimal` or `rand_chacha` build can change numerical
+    behaviour silently. KAIROS is an application, not a library: commit
+    the lock.
 
 ---
 

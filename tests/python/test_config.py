@@ -122,6 +122,47 @@ def test_staleness_gate_is_armed(cfg: dict) -> None:
     assert st["max_state_age_seconds"] > 0
 
 
+def test_timeframe_retention_exceeds_minimum(cfg: dict) -> None:
+    """Retention below a detector's minimum means it silently reads a short window (SPEC 22.8)."""
+    tfs = cfg["timeframes"]
+    assert set(tfs) == {"m1", "m5", "m15", "h1", "h4", "d1"}
+    for name, tf in tfs.items():
+        assert tf["retain"] >= tf["min"] * 2, f"{name}: retain {tf['retain']} too close to min {tf['min']}"
+    total = sum(tf["retain"] for tf in tfs.values())
+    assert total < 20000, f"{total} candles will not sit comfortably in process memory"
+
+
+def test_signals_are_never_retried(cfg: dict) -> None:
+    """A retried signal re-enters a trade that stopped being valid while it waited (SPEC 24.4)."""
+    q = cfg["queues"]
+    assert q["signals_attempts"] == 1, "signals must dead-letter, not retry"
+    assert q["journal_attempts"] > 1, "journal rows are idempotent and must be retried"
+    assert q["outcomes_attempts"] > 1, "a lost fill is a position with unknown basis"
+
+
+def test_gap_handling_is_bounded(cfg: dict) -> None:
+    """Splicing a non-contiguous bar corrupts every lookback window spanning it (SPEC 24.2)."""
+    r = cfg["recovery"]
+    assert r["max_backfill_bars"] > 0
+    assert r["feed_watchdog_seconds"] <= 30, "a stale feed must be caught well inside max_state_age"
+    assert r["shutdown_deadline_seconds"] > 0
+
+
+def test_empty_bars_are_synthesized(cfg: dict) -> None:
+    """Without this the contiguity check fires on every quiet minute (SPEC 25.3)."""
+    ing = cfg["ingestion"]
+    assert ing["synthesize_empty_bars"] is True
+    assert ing["close_on_clock"] is True, "a quiet market must not stall the cascade"
+    assert ing["tick_source"] in ("websocket", "dom_poll", "external")
+
+
+def test_calendar_is_configured(cfg: dict) -> None:
+    """A weekend is a 47h gap; untreated, every timeframe rebuilds each Monday (SPEC 25.4)."""
+    cal = cfg["calendar"]
+    assert cal["path"].startswith("~/"), "calendar lives outside the repo"
+    assert cal["week_open_utc"] and cal["week_close_utc"]
+
+
 def test_simulation_is_seeded(cfg: dict) -> None:
     """An unseeded simulation cannot be reproduced, so a bad trade cannot be debugged."""
     sim = cfg["simulation"]
