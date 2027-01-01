@@ -1,0 +1,106 @@
+# ============================================================
+# PUBLIC REPO — nothing account-specific may land here.
+#
+# Real config lives in ~/.kairos/, outside this tree entirely.
+# These rules are the second line of defence, not the first.
+# ============================================================
+
+# Credentials — should never exist in this folder at all
+.env
+.env.*
+!config/env.example
+*.session
+*.session-journal
+*.pem
+*.key
+*.p12
+credentials*
+secrets*
+*_secret*
+*_credentials*
+
+# Local config overrides
+local.toml
+config/local.toml
+!config/local.example.toml
+
+# Runtime state — account-identifying
+state/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+dump.rdb
+
+# Trade records — contain balances, tickets, account numbers
+logs/
+*.log
+trades_*.csv
+positions_*.json
+journal_*.json
+equity_*.csv
+
+# Measured latency / tuning output — your edge, keep it local
+latency_profile.json
+tuned_weights.toml
+threshold_results.csv
+
+# ============================================================
+# Rust
+# ============================================================
+target/
+**/*.rs.bk
+*.pdb
+
+# ============================================================
+# Python
+# ============================================================
+__pycache__/
+*.py[cod]
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+_libkairos*.so
+_libkairos*.pyd
+
+# ============================================================
+# Playwright
+# ============================================================
+.playwright/
+playwright-report/
+test-results/
+browser-profile/
+screenshots/
+
+# ============================================================
+# Data
+# ============================================================
+data/
+*.parquet
+*.feather
+candles_*.csv
+!tests/fixtures/**
+
+# ============================================================
+# Editors / OS
+# ============================================================
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+.ipynb_checkpoints/
+
+# ============================================================
+# Claude Code
+# ============================================================
+.claude/settings.local.json

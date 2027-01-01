@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# KAIROS pre-commit secret scanner.
+#
+# Public repo — a leaked Telegram session or API hash is scraped within
+# minutes of landing. This blocks the commit before that can happen.
+#
+# Install:  git config core.hooksPath .githooks
+# Bypass:   git commit --no-verify   (don't)
+
+set -uo pipefail
+
+RED=$'\033[0;31m'; YEL=$'\033[0;33m'; GRN=$'\033[0;32m'; NC=$'\033[0m'
+fail=0
+
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$staged" ] && exit 0
+
+# ---------------------------------------------------------------
+# 1. Filenames that must never be committed
+# ---------------------------------------------------------------
+while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    case "$f" in
+        config/env.example|config/local.example.toml) continue ;;
+    esac
+    case "$(basename "$f")" in
+        .env|.env.*|*.session|*.session-journal|*.pem|*.key|*.p12|local.toml)
+            echo "${RED}BLOCKED${NC} $f — credential file"; fail=1 ;;
+        *.db|*.sqlite|*.sqlite3|dump.rdb)
+            echo "${RED}BLOCKED${NC} $f — runtime database"; fail=1 ;;
+    esac
+done <<< "$staged"
+
+# ---------------------------------------------------------------
+# 2. Secret-shaped content
+#    scan <label> <regex> [remediation note]
+# ---------------------------------------------------------------
+scan() {
+    local label="$1" rx="$2" note="${3:-}" f line
+    for f in $staged; do
+        [ -f "$f" ] || continue
+        case "$f" in
+            .githooks/*|config/env.example|config/local.example.toml|*.md) continue ;;
+        esac
+        file --mime-encoding "$f" 2>/dev/null | grep -q binary && continue
+
+        line=$(git show ":$f" 2>/dev/null | grep -nE -e "$rx" | head -1 | cut -d: -f1)
+        if [ -n "$line" ]; then
+            echo "${RED}BLOCKED${NC} $f:$line — $label"
+            [ -n "$note" ] && echo "          ${YEL}$note${NC}"
+            fail=1
+        fi
+    done
+}
+
+scan "Telegram bot token" \
+     '[0-9]{8,10}:AA[A-Za-z0-9_-]{33}' \
+     'revoke via @BotFather'
+
+scan "Telegram API hash" \
+     'api_hash["'"'"' ]*[:=]["'"'"' ]*[0-9a-f]{32}' \
+     'regenerate at my.telegram.org'
+
+scan "Telethon session string" \
+     '[12][A-Za-z0-9+/=_-]{200,}' \
+     'grants full read access to your Telegram account'
+
+scan "AWS access key" \
+     'AKIA[0-9A-Z]{16}'
+
+scan "Private key block" \
+     'BEGIN [A-Z ]*PRIVATE KEY'
+
+scan "Generic API key" \
+     '(api[_-]?key|apikey|access[_-]?token)["'"'"' ]*[:=]["'"'"' ]*["'"'"'][A-Za-z0-9_-]{24,}["'"'"']'
+
+scan "Hardcoded password" \
+     '(password|passwd|pwd)["'"'"' ]*[:=]["'"'"' ]*["'"'"'][^"'"'"' ]{8,}["'"'"']'
+
+scan "MT5 login" \
+     'MT5_LOGIN["'"'"' ]*[:=]["'"'"' ]*[0-9]{6,}' \
+     'account number'
+
+# ---------------------------------------------------------------
+# 3. Warn: account-specific values in the public default config
+# ---------------------------------------------------------------
+for f in $staged; do
+    [ "$f" = "config/default.toml" ] || continue
+    if git show ":$f" 2>/dev/null | grep -nEq '^[[:space:]]*(equity|balance)[[:space:]]*='; then
+        echo "${YEL}WARN${NC}    $f — account equity belongs in ~/.kairos/local.toml"
+    fi
+done
+
+# ---------------------------------------------------------------
+if [ "$fail" -ne 0 ]; then
+    cat <<EOF
+
+${RED}Commit blocked.${NC}
+
+This is a public repository. Move the flagged values to ~/.kairos/
+and unstage the files:
+
+    git restore --staged <file>
+
+If a secret has already been pushed, rotate it first — removing it from
+history does not un-leak it.
+
+EOF
+    exit 1
+fi
+
+echo "${GRN}secret scan clean${NC}"
+exit 0

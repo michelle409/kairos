@@ -1,0 +1,17 @@
+[package]
+name = "kairos-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "_libkairos"
+crate-type = ["cdylib"]
+
+[dependencies]
+kairos-core = { workspace = true, features = ["python"] }
+kairos-risk = { workspace = true, features = ["python"] }
+pyo3.workspace = true

@@ -1,0 +1,33 @@
+# Copy to ~/.kairos/local.toml — NOT into this repo.
+# Merged over config/default.toml. Only include what you change.
+
+[account]
+equity = 1100.0
+max_total_lots = 0.05
+
+[risk]
+base_pct = 0.007
+max_daily_loss_r = 3.0
+
+# Channels to watch. Blank list = all dialogs.
+[telegram]
+sources = [
+    # "@some_gold_signals",
+    # -1001234567890,
+]
+
+# Per-source trust, learned from tracked win rate.
+# Multiplies the final score. Start everything at 1.0.
+[telegram.trust]
+# "@some_gold_signals" = 1.0
+
+# Your tuned values go here after running the threshold search.
+# Do not publish these.
+[scoring.thresholds]
+killzone = 65
+offpeak = 75
+poor_regime = 80
+
+[execution]
+dry_run = true
+demo_only = true
