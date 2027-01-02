@@ -39,6 +39,13 @@ against it and no browser involved.
 
 ### Phase 3 — Validation
 **Entry:** Phase 2 complete.
+
+**Design constraint, not an entry gate:** threshold search must score every
+signal once and sweep the stored component breakdowns, never re-run the
+backtest per candidate (`SPEC.md` §22.2). A full two-year pass measures at
+~11 minutes, which is fine once and unacceptable a hundred times. Detector
+output does not depend on the threshold, so re-running them is wasted work
+however fast they become.
 **Exit:** backtest over ≥2 years of XAUUSD data with the full reporting
 format; threshold search run and a plateau chosen; walk-forward showing
 positive expectancy in ≥8 of 12 months; **the scorer beats its shuffled

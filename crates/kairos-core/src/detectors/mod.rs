@@ -13,7 +13,7 @@ pub mod session;
 pub mod structure;
 pub mod swing;
 
-pub use fvg::{detect_fvg, Fvg};
+pub use fvg::{detect_fvg, detect_fvg_per_atr, Fvg};
 pub use indicators::{adx, atr, ema, rsi, sma};
 pub use liquidity::{
     asian_range, detect_equal_levels, detect_sweeps, previous_day_levels, EqualLevel, LevelKind,

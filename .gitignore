@@ -24,8 +24,10 @@ local.toml
 config/local.toml
 !config/local.example.toml
 
-# Runtime state — account-identifying
-state/
+# Runtime state — account-identifying. Root-anchored so it does not
+# swallow source directories named `state/` (kairos-core/src/state,
+# python/kairos/state).
+/state/
 *.db
 *.db-*
 *.sqlite

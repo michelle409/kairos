@@ -18,6 +18,9 @@ Conventions throughout:
 
 ```rust
 pub struct Candle {
+    /// CLOSE time of the bar, not its open. The M5 bar covering
+    /// 13:00:00-13:04:59 has ts = 13:05:00. Every timestamp comparison in
+    /// this spec assumes this; a start-time convention inverts them all.
     pub ts:     DateTime<Utc>,
     pub open:   Decimal,
     pub high:   Decimal,
@@ -1152,6 +1155,53 @@ after    O(detectors)          ~20 µs, flat
 The mean improvement is not the point. The variance is: a signal landing
 mid-recompute must not wait on a recompute it did not cause.
 
+**`incremental_matches_batch` is satisfiable by a full rebuild**, and that
+is acceptable — with one architectural condition, below. It does make the
+test vacuous until a true incremental path exists (batch trivially matches
+batch), so the test's value is latent rather than current.
+
+Measured, release build, 200 iterations per timeframe:
+
+| TF | retention | µs/advance | cost ÷ bars, vs M1 |
+|---|---|---|---|
+| M1 | 720 | 154 | 1.0 |
+| M5 | 2880 | **3062** | **5.0** |
+| M15 | 960 | 224 | 1.1 |
+| H1 | 720 | 151 | 1.0 |
+| H4 | 360 | 62 | 0.8 |
+| D1 | 120 | 18 | 0.7 |
+
+**Live, this does not matter.** `advance()` runs on bar close, in the
+background, with nothing waiting on it — which was §22.2's whole point.
+Three milliseconds once per M5 close is free.
+
+**M5 is superlinear**: four times the bars of M1 for twenty times the cost.
+The quadratic terms are the detectors that scan swing *pairs* — order
+blocks and equal levels. So M5 retention of 2880 is near the practical
+ceiling for a rebuild-per-advance; raising it is not a linear trade.
+
+A full two-year backtest across all six timeframes is ~11 minutes, almost
+all of it M5.
+
+#### The condition that replaces "make it incremental"
+
+Eleven minutes is fine **once**. It is not fine a hundred times, which is
+what a naive threshold search would do.
+
+So the requirement is on the search, not the detectors: **score every
+signal once, persist the component breakdown, then sweep thresholds over
+the stored scores.** Detector output does not depend on the threshold, so
+re-running them per candidate is wasted work regardless of how fast they
+get. `score_components` in LEARNING.md already exists for this.
+
+The same holds for walk-forward (the partition changes, the scores do not)
+and for the shuffled-label control (the labels shuffle, the scores do not).
+Phase 3 therefore needs roughly one scoring pass.
+
+True incremental detectors remain worth doing — they would make the
+backtest interactive rather than coffee-length — but they are an
+optimisation, not a gate.
+
 **Invariants.**
 
 - `MarketState` is only mutated by the bar-close task, never by a scorer.
@@ -1340,7 +1390,11 @@ fn higher_tf_never_reads_a_forming_bar() {
         for tf in Timeframe::all() {
             let last = state.tfs[tf].bars.last().unwrap();
             // the bar must have CLOSED at or before t
-            assert!(last.ts + tf.duration() <= t,
+            // ts is CLOSE time (§0), so a bar is readable once its close
+            // has passed. With start-time ts this would be
+            // `last.ts + tf.duration() <= t`; under close-time that hides
+            // a closed bar for a whole extra period.
+            assert!(last.ts <= t,
                     "{tf:?} exposed a forming bar at {t}");
         }
     }

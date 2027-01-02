@@ -78,6 +78,66 @@ pub fn detect_fvg(bars: &[Candle], atr: Decimal) -> Vec<Fvg> {
     mark_mitigation(bars, merged)
 }
 
+/// Variant of [`detect_fvg`] using per-index ATR (SPEC §7, PHASE2
+/// pitfall 24). Each middle candle `i` is sized against `atr[i]` — the
+/// "ATR at the index in question" the SPEC line 13 requires. The
+/// scalar-ATR variant only matches that semantic when the caller slices
+/// a 3-candle window; a caller that computes one ATR over a long slice
+/// and passes it in gets the size floor wrong on every gap but one,
+/// and nothing fails.
+///
+/// When `atr[i]` is `None` (an index below the ATR warmup) the size
+/// floor degrades to the raw 1.50 USD minimum — equivalent to passing
+/// zero to the scalar variant.
+#[must_use]
+pub fn detect_fvg_per_atr(bars: &[Candle], atr: &[Option<Decimal>]) -> Vec<Fvg> {
+    if bars.len() < 3 {
+        return Vec::new();
+    }
+    let mut raw: Vec<Fvg> = Vec::new();
+
+    for i in 1..bars.len() - 1 {
+        let prev = &bars[i - 1];
+        let mid = &bars[i];
+        let next = &bars[i + 1];
+
+        let a_i = atr.get(i).copied().flatten().unwrap_or(dec!(0));
+        let size_floor = (dec!(0.5) * a_i).max(dec!(1.50));
+
+        if prev.high < next.low && mid.close > mid.open {
+            let top = next.low;
+            let bottom = prev.high;
+            if top - bottom >= size_floor {
+                raw.push(Fvg {
+                    index: i,
+                    top,
+                    bottom,
+                    side: Side::Buy,
+                    mitigated_at: None,
+                });
+            }
+            continue;
+        }
+
+        if prev.low > next.high && mid.close < mid.open {
+            let top = prev.low;
+            let bottom = next.high;
+            if top - bottom >= size_floor {
+                raw.push(Fvg {
+                    index: i,
+                    top,
+                    bottom,
+                    side: Side::Sell,
+                    mitigated_at: None,
+                });
+            }
+        }
+    }
+
+    let merged = merge_overlapping(raw);
+    mark_mitigation(bars, merged)
+}
+
 fn merge_overlapping(raw: Vec<Fvg>) -> Vec<Fvg> {
     if raw.len() < 2 {
         return raw;

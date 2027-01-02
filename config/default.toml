@@ -59,7 +59,10 @@ liquidity_wick_min_usd = 1.00
 london_kz = [7, 10]
 ny_am_kz = [12, 15]
 overlap = [12, 16]
-session_reset_hour = 20      # broker day boundary, not UTC midnight
+session_reset_hour = 20      # broker day boundary, not UTC midnight.
+                             # Must be divisible by 4: the H4 cascade
+                             # aligns to it, and a misaligned boundary
+                             # makes every H4 bar drift (SPEC 25.1).
 
 # Component weights, 100 total.
 # PLACEHOLDER — must be set by threshold search, not assumed.

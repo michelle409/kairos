@@ -16,6 +16,7 @@ pub mod detectors;
 pub mod model;
 pub mod scoring;
 pub mod sim;
+pub mod state;
 
 /// Crate version, surfaced through the Python module for diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
