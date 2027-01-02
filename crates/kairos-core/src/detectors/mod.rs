@@ -1,0 +1,22 @@
+//! Detectors — pure functions of bars, sorted-by-index output, no
+//! lookahead. Each module carries its SPEC section reference.
+//!
+//! Build order: swing → indicators → structure → fvg → liquidity.
+//! Add `pub mod <name>;` here as each module lands.
+
+pub mod fvg;
+pub mod indicators;
+pub mod liquidity;
+pub mod structure;
+pub mod swing;
+
+pub use fvg::{detect_fvg, Fvg};
+pub use indicators::{atr, ema, rsi, sma};
+pub use liquidity::{
+    asian_range, detect_equal_levels, detect_sweeps, previous_day_levels, EqualLevel, LevelKind,
+    LiquidityLevel, Sweep, SweepDirection,
+};
+pub use structure::{
+    detect_mss, detect_structure, is_displacement, trend_state, StructureEvent, Trend,
+};
+pub use swing::{detect_swings, Swing, SwingKind};

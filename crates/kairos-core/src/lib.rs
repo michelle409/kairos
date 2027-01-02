@@ -12,6 +12,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod detectors;
+pub mod model;
+
 /// Crate version, surfaced through the Python module for diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

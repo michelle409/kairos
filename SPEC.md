@@ -93,8 +93,9 @@ Required test — this is the one that matters:
 for n in (2*lookback + 1)..bars.len() {
     let partial = detect_swings(&bars[0..n], lookback);
     let full    = detect_swings(&bars, lookback);
-    let expected: Vec<_> = full.iter()
+    let expected: Vec<Swing> = full.iter()
         .filter(|s| s.index + lookback < n)
+        .cloned()
         .collect();
     assert_eq!(partial, expected);   // no repaint, ever
 }
@@ -137,6 +138,9 @@ pub fn detect_structure(
     bars: &[Candle],
     swings: &[Swing],
 ) -> Vec<(usize, StructureEvent)>
+// The usize is the index of the CONFIRMING CLOSE, not of the last swing.
+// MSS (§4) pairs a CHoCH with a sweep "within max_bars", which is only
+// meaningful against confirmation-time bar indices.
 ```
 
 Over the last four alternating swings, with `L[-1]` the newest price and
@@ -293,6 +297,10 @@ pub struct Fvg {
 }
 
 pub fn detect_fvg(bars: &[Candle], atr: Decimal) -> Vec<Fvg>
+// `atr` is the ATR AT THE MIDDLE CANDLE's index, supplied by the caller.
+// The caller computes an ATR series and passes the value for bars[i].
+// Passing a single ATR for the whole slice makes the size floor wrong on
+// every gap but one.
 ```
 
 Three-candle imbalance at middle index `i`:
@@ -300,11 +308,11 @@ Three-candle imbalance at middle index `i`:
 ```
 Bullish:  bars[i-1].high < bars[i+1].low
           AND bars[i].close > bars[i].open       // directional middle
-          zone = (bars[i+1].low, bars[i-1].high)
+          zone: top = bars[i+1].low, bottom = bars[i-1].high
 
 Bearish:  bars[i-1].low  > bars[i+1].high
           AND bars[i].close < bars[i].open
-          zone = (bars[i-1].low, bars[i+1].high)
+          zone: top = bars[i-1].low, bottom = bars[i+1].high
 ```
 
 The directional-middle requirement is not optional. Without it the detector

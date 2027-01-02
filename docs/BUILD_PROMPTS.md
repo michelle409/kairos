@@ -176,6 +176,10 @@ BUILD, IN THIS ORDER
           Gate: account-level drawdown across a sequence of trades.
 
   Step 12 scoring/                     SPEC.md §14, §15
+          If you call detect_fvg here, pass the ATR AT THE MIDDLE CANDLE's
+          index, not one ATR for the whole slice (pitfall 24). Nothing
+          fails if you get this wrong — the size floor is just silently
+          wrong on every gap but one.
           Gate: hard rejects fire BEFORE any scoring work happens. A signal
           that fails a hard reject must never reach the component loop.
           The weights in config are PLACEHOLDERS — do not treat them as
@@ -255,6 +259,8 @@ BUILD, IN THIS ORDER
           H1 trend and M5 structure at once.
           A forming bar lives in a separate field detectors cannot reach.
           Retention and warmup minimums are in §22.8 and config.
+          When wiring detectors in, detect_fvg needs the ATR at each
+          middle candle's index, not one ATR for the slice (pitfall 24).
 
 GATE — run these, paste the real output:
   cargo fmt --check

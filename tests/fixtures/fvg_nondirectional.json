@@ -1,0 +1,33 @@
+{
+  "bars": [
+    {
+      "ts": "2027-01-02T00:00:00Z",
+      "open": "99",
+      "high": "100",
+      "low": "98",
+      "close": "99",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:05:00Z",
+      "open": "104",
+      "high": "104",
+      "low": "100",
+      "close": "101",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:10:00Z",
+      "open": "104",
+      "high": "105",
+      "low": "103",
+      "close": "104",
+      "volume": "0",
+      "closed": true
+    }
+  ],
+  "atr": "2",
+  "expected_count": 0
+}

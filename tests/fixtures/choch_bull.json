@@ -1,0 +1,176 @@
+{
+  "bars": [
+    {
+      "ts": "2027-01-02T00:00:00Z",
+      "open": "10",
+      "high": "10.5",
+      "low": "9.5",
+      "close": "10",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:05:00Z",
+      "open": "11",
+      "high": "11.5",
+      "low": "10.5",
+      "close": "11",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:10:00Z",
+      "open": "12",
+      "high": "12.5",
+      "low": "11.5",
+      "close": "12",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:15:00Z",
+      "open": "13",
+      "high": "13.5",
+      "low": "12.5",
+      "close": "13",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:20:00Z",
+      "open": "14",
+      "high": "14.5",
+      "low": "13.5",
+      "close": "14",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:25:00Z",
+      "open": "15",
+      "high": "15.5",
+      "low": "14.5",
+      "close": "15",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:30:00Z",
+      "open": "16",
+      "high": "16.5",
+      "low": "15.5",
+      "close": "16",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:35:00Z",
+      "open": "17",
+      "high": "17.5",
+      "low": "16.5",
+      "close": "17",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:40:00Z",
+      "open": "18",
+      "high": "18.5",
+      "low": "17.5",
+      "close": "18",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:45:00Z",
+      "open": "19",
+      "high": "19.5",
+      "low": "18.5",
+      "close": "19",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:50:00Z",
+      "open": "20",
+      "high": "20.5",
+      "low": "19.5",
+      "close": "20",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T00:55:00Z",
+      "open": "21",
+      "high": "21.5",
+      "low": "20.5",
+      "close": "21",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T01:00:00Z",
+      "open": "14",
+      "high": "14.5",
+      "low": "13.5",
+      "close": "14",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T01:05:00Z",
+      "open": "14",
+      "high": "16.5",
+      "low": "13.5",
+      "close": "16",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T01:10:00Z",
+      "open": "14",
+      "high": "14.5",
+      "low": "13.5",
+      "close": "14",
+      "volume": "0",
+      "closed": true
+    },
+    {
+      "ts": "2027-01-02T01:15:00Z",
+      "open": "14",
+      "high": "14.5",
+      "low": "13.5",
+      "close": "14",
+      "volume": "0",
+      "closed": true
+    }
+  ],
+  "swings": [
+    {
+      "index": 2,
+      "price": "10",
+      "kind": "low"
+    },
+    {
+      "index": 5,
+      "price": "12",
+      "kind": "high"
+    },
+    {
+      "index": 8,
+      "price": "9",
+      "kind": "low"
+    },
+    {
+      "index": 11,
+      "price": "15",
+      "kind": "high"
+    }
+  ],
+  "expected": [
+    {
+      "index": 13,
+      "event": "choch_bull"
+    }
+  ]
+}

@@ -176,7 +176,14 @@ Carried from the research. Each is a real defect found in a real repository.
     and nothing fails — H1 trend can contradict the M5 bars beneath it
     while both are individually correct. Derive all six from one tick
     stream (`SPEC.md` §25.1).
-24. **An uncommitted `Cargo.lock`.** Exit criterion 4 requires Monte Carlo
+24. **Passing one ATR for a whole slice of candles.** `detect_fvg` takes a
+    scalar `atr`, which by SPEC.md line 13 means the ATR *at the index in
+    question* — the middle candle of each gap. A caller that computes one
+    ATR and passes it for the entire slice gets the size floor wrong on
+    every gap but one, and nothing fails. The detector cannot catch this;
+    only the call site can. No call site exists yet — it lands in scoring
+    or market state.
+25. **An uncommitted `Cargo.lock`.** Exit criterion 4 requires Monte Carlo
     to produce identical output on both machines. Without a committed lock
     file, CI and each Mac resolve their own dependency versions, and a
     different `rust_decimal` or `rand_chacha` build can change numerical
