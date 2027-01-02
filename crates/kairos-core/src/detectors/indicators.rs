@@ -137,6 +137,105 @@ fn rsi_from(avg_gain: Decimal, avg_loss: Decimal) -> Decimal {
     dec!(100) - (dec!(100) / (dec!(1) + rs))
 }
 
+/// Average Directional Index (Wilder).
+///
+/// Used by the market-regime classifier (SPEC §12): `adx > 25` ⇒ Trending.
+///
+/// ```text
+/// up_move   = high[i] - high[i-1]
+/// down_move = low[i-1] - low[i]
+/// +dm[i] = up_move   if up_move > down_move and up_move > 0, else 0
+/// -dm[i] = down_move if down_move > up_move and down_move > 0, else 0
+/// tr[i]  = max(high-low, |high-prev_close|, |low-prev_close|)
+///
+/// Wilder-smooth +dm, -dm, tr over `period` bars. Then:
+/// +di = 100 * smoothed_+dm / smoothed_tr
+/// -di = 100 * smoothed_-dm / smoothed_tr
+/// dx  = 100 * |+di - -di| / (+di + -di)
+/// adx = Wilder-smooth(dx, period)
+/// ```
+///
+/// The first valid `adx[i]` lands at `i = 2*period` (one `period` for the
+/// DM/TR seed, one more for ADX's own seed). Streaming, no lookahead.
+#[must_use]
+pub fn adx(bars: &[Candle], period: usize) -> Vec<Option<Decimal>> {
+    let n = bars.len();
+    let mut out = vec![None; n];
+    if period == 0 || n < 2 * period {
+        return out;
+    }
+
+    // Per-bar +DM, -DM, TR. Index 0 has no predecessor so all three are 0.
+    let mut plus_dm = vec![dec!(0); n];
+    let mut minus_dm = vec![dec!(0); n];
+    let mut tr = vec![dec!(0); n];
+    for i in 1..n {
+        let up = bars[i].high - bars[i - 1].high;
+        let dn = bars[i - 1].low - bars[i].low;
+        if up > dn && up > dec!(0) {
+            plus_dm[i] = up;
+        }
+        if dn > up && dn > dec!(0) {
+            minus_dm[i] = dn;
+        }
+        let range = bars[i].high - bars[i].low;
+        let up_tr = (bars[i].high - bars[i - 1].close).abs();
+        let dn_tr = (bars[i].low - bars[i - 1].close).abs();
+        tr[i] = range.max(up_tr).max(dn_tr);
+    }
+
+    // Wilder smoothing: sum of first `period` values (starting at i=1), then
+    // recursion `s[i] = s[i-1] - s[i-1]/period + x[i]`.
+    let period_dec = Decimal::from(period);
+    let mut s_plus: Decimal = plus_dm[1..=period].iter().sum();
+    let mut s_minus: Decimal = minus_dm[1..=period].iter().sum();
+    let mut s_tr: Decimal = tr[1..=period].iter().sum();
+
+    // DX series — computed per bar from smoothed components, starting at
+    // index `period`.
+    let mut dx = vec![None; n];
+    let compute_dx = |s_plus: Decimal, s_minus: Decimal, s_tr: Decimal| -> Option<Decimal> {
+        if s_tr == dec!(0) {
+            return None;
+        }
+        let plus_di = dec!(100) * s_plus / s_tr;
+        let minus_di = dec!(100) * s_minus / s_tr;
+        let denom = plus_di + minus_di;
+        if denom == dec!(0) {
+            return Some(dec!(0));
+        }
+        Some(dec!(100) * (plus_di - minus_di).abs() / denom)
+    };
+    dx[period] = compute_dx(s_plus, s_minus, s_tr);
+
+    for i in (period + 1)..n {
+        s_plus = s_plus - s_plus / period_dec + plus_dm[i];
+        s_minus = s_minus - s_minus / period_dec + minus_dm[i];
+        s_tr = s_tr - s_tr / period_dec + tr[i];
+        dx[i] = compute_dx(s_plus, s_minus, s_tr);
+    }
+
+    // ADX = Wilder smoothing of DX. Seed at index `2*period - 1` with the
+    // mean of DX over [period, 2*period - 1] (exactly `period` values).
+    // Skip entries where dx is None (s_tr was zero — extremely flat
+    // regime): treat as 0 so the seed is stable.
+    let seed_start = period;
+    let seed_end = 2 * period - 1; // inclusive
+    let seed_sum: Decimal = (seed_start..=seed_end)
+        .map(|i| dx[i].unwrap_or(dec!(0)))
+        .sum();
+    let mut running = seed_sum / period_dec;
+    out[seed_end] = Some(running);
+
+    let period_minus_1 = Decimal::from(period - 1);
+    for i in (seed_end + 1)..n {
+        let d = dx[i].unwrap_or(dec!(0));
+        running = (running * period_minus_1 + d) / period_dec;
+        out[i] = Some(running);
+    }
+    out
+}
+
 /// Simple Moving Average over a flat slice of Decimals.
 #[must_use]
 pub fn sma(values: &[Decimal], period: usize) -> Vec<Option<Decimal>> {
@@ -297,5 +396,65 @@ mod tests {
     #[test]
     fn sma_short_input_is_all_none() {
         assert!(sma(&[dec!(1), dec!(2)], 3).iter().all(|v| v.is_none()));
+    }
+
+    // ADX on a monotonic uptrend should saturate high. A strictly-rising
+    // series has +DM>0 and -DM=0 at every bar after the first, so +DI is
+    // large, -DI is zero, and DX = 100 on every step. ADX's Wilder seed
+    // over fourteen DX values of 100 is 100, so ADX should be 100 once it
+    // becomes valid.
+    #[test]
+    fn adx_on_monotonic_trend_is_saturated() {
+        let bars: Vec<Candle> = (1..=40)
+            .map(|v| mk(Decimal::from(v), Decimal::from(v), Decimal::from(v)))
+            .collect();
+        let got = adx(&bars, 14);
+        // First valid index is 2*period - 1 = 27.
+        assert!(got[26].is_none(), "too early: {:?}", got[26]);
+        let v = got[27].expect("adx at 2*period - 1 should be some");
+        assert_eq!(v, dec!(100));
+        // And it stays saturated.
+        let last = got[39].unwrap();
+        assert_eq!(last, dec!(100));
+    }
+
+    // Flat series: no high/low movement, so +DM = -DM = 0, TR = 0. The
+    // division-by-zero guard returns None for DX entries and the ADX seed
+    // averages zeros → ADX = 0.
+    #[test]
+    fn adx_on_flat_series_is_zero() {
+        let bars: Vec<Candle> = (0..40)
+            .map(|_| mk(dec!(100), dec!(100), dec!(100)))
+            .collect();
+        let got = adx(&bars, 14);
+        assert_eq!(got[27], Some(dec!(0)));
+    }
+
+    #[test]
+    fn adx_short_input_is_all_none() {
+        let bars: Vec<Candle> = (0..20)
+            .map(|_| mk(dec!(100), dec!(99), dec!(99.5)))
+            .collect();
+        let got = adx(&bars, 14);
+        assert!(got.iter().all(|v| v.is_none()));
+    }
+
+    // The no-lookahead check — lengthening the series must not change any
+    // earlier value.
+    #[test]
+    fn adx_uses_only_past_bars_streaming() {
+        let bars: Vec<Candle> = (1..=40)
+            .map(|v| {
+                let d = Decimal::from(v);
+                mk(d + dec!(0.5), d - dec!(0.5), d)
+            })
+            .collect();
+        let full = adx(&bars, 14);
+        for n in 29..=bars.len() {
+            let partial = adx(&bars[0..n], 14);
+            for i in 0..n {
+                assert_eq!(partial[i], full[i], "adx drift at n={n} i={i}");
+            }
+        }
     }
 }

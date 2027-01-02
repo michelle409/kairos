@@ -183,7 +183,21 @@ Carried from the research. Each is a real defect found in a real repository.
     every gap but one, and nothing fails. The detector cannot catch this;
     only the call site can. No call site exists yet — it lands in scoring
     or market state.
-25. **An uncommitted `Cargo.lock`.** Exit criterion 4 requires Monte Carlo
+25. **A library Normal distribution in the Monte Carlo.** Box-Muller and
+    Ziggurat both route through `ln`/`sqrt`/`sin`, and libm results differ
+    between platforms — so the same seed gives different bytes on two
+    Macs, which is exit criterion 4. Irwin-Hall with integer arithmetic
+    instead (`SPEC.md` §13). This one looks like cleanup when someone
+    finds it later; it is not.
+26. **One RNG drawn sequentially across Monte Carlo replays.** The result
+    then depends on completion order, so the loop can never be
+    parallelised without changing its output. Derive a per-replay seed
+    (`SPEC.md` §13).
+27. **Conflating planned R with realised R.** Monte Carlo anchors to the
+    intended stop distance; the journal records what the fill actually
+    returned. Comparing them without saying which is which makes every
+    expectancy number suspect (`SPEC.md` §13.3).
+28. **An uncommitted `Cargo.lock`.** Exit criterion 4 requires Monte Carlo
     to produce identical output on both machines. Without a committed lock
     file, CI and each Mac resolve their own dependency versions, and a
     different `rust_decimal` or `rand_chacha` build can change numerical

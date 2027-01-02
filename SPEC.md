@@ -405,7 +405,11 @@ pub fn atr(bars: &[Candle], period: usize) -> Vec<Option<Decimal>>
 pub fn rsi(bars: &[Candle], period: usize) -> Vec<Option<Decimal>>
 pub fn ema(bars: &[Candle], period: usize) -> Vec<Option<Decimal>>
 pub fn sma(values: &[Decimal], period: usize) -> Vec<Option<Decimal>>
+pub fn adx(bars: &[Candle], period: usize) -> Vec<Option<Decimal>>
 ```
+
+`adx` lives here rather than inside §12 because regime classification is a
+consumer of it, not its owner. §12's rule needs ADX(14).
 
 ATR uses Wilder smoothing:
 
@@ -443,6 +447,15 @@ pub fn classify(ts: DateTime<Utc>) -> Session
 | Dead | everything else |
 
 Scoring: Overlap 10, London 9, NyAm 8, Asian 2, NyPm 2, Dead 0.
+
+**12:00–15:00 UTC is both NyAm and Overlap.** Classify it as **Overlap**.
+That is the permissive reading — Overlap scores 10 against NyAm's 8 — and
+it is chosen on the merits: the London/NY overlap genuinely is the deepest
+liquidity window of the gold day, which is what the higher weight is for.
+
+It is stated here rather than left to the implementer because picking the
+higher-scoring of two valid labels is a bias toward taking trades, and a
+bias that large belongs in the spec where Phase 3 can measure it.
 
 Measured basis: NY morning averages ~$23/hour of range against London's ~$14.
 
@@ -506,6 +519,19 @@ pub fn monte_carlo(
     side:    Side,
     bars_remaining: usize,
     replays: usize,          // default 1000
+
+// SEEDING. Each replay derives its own RNG:
+//     ChaCha8Rng::seed_from_u64(seed ^ (replay_index as u64).wrapping_mul(0x9E3779B97F4A7C15))
+// NOT one RNG drawn sequentially across replays. A shared stream makes the
+// result depend on completion order, so rayon would break byte-identity —
+// and exit criterion 4 requires identical output on both machines.
+// Per-replay seeding is order-independent: single-threaded and parallel
+// produce the same bytes.
+//
+// NO FLOATING-POINT TRANSCENDENTALS on this path. A library Normal using
+// Box-Muller or Ziggurat routes through ln/sqrt/sin, whose libm results
+// differ between platforms. Use Irwin-Hall (sum of 12 uniforms) with
+// integer arithmetic. Do not "clean this up" by swapping in rand_distr.
     seed:    u64,            // default 19
     latency: LatencyModel,
 ) -> McResult
@@ -551,6 +577,27 @@ pub fn survival(
 Path simulation of one trade answers the wrong question. This answers
 whether the configured risk survives a realistic losing streak, against a
 drawdown floor that ratchets with the equity high-water mark.
+
+---
+
+### 13.3 Planned R and realised R are different numbers
+
+Two R values exist and they must not be conflated.
+
+| | Anchored to | Used by |
+|---|---|---|
+| **Planned R** | the *intended* `\|entry - stop\|` | Monte Carlo, sizing, thresholds |
+| **Realised R** | the *actual average fill* to the same stop | journal, outcomes, learning |
+
+Monte Carlo anchors to planned R, so slippage shows up as an R drag rather
+than silently redefining the unit — otherwise every simulated trade would
+measure itself against a different yardstick and the distribution would be
+meaningless.
+
+The journal records realised R, because what the trade actually returned is
+what the learning layer must read (§26.5, LEARNING.md).
+
+Never compare one to the other without saying which is which.
 
 ---
 
